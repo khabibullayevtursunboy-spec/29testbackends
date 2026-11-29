@@ -1,4 +1,4 @@
-import os, secrets, string, json, re, time
+import os, secrets, string, json, re, time, threading
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import timedelta
 from django.utils import timezone
@@ -674,6 +674,108 @@ def _groq_json_for_source(system_prompt: str, source_text: str, model: str, url:
     raise ValueError('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring. ' + last_detail)
 
 
+def _drafts_from_source_questions(source_questions) -> list:
+    drafts = []
+    for item in source_questions[:80]:
+        if not isinstance(item, dict):
+            continue
+        question_text = str(item.get('questionText') or '').strip()
+        if not question_text:
+            continue
+        kind = item.get('questionType')
+        if kind not in ['single_choice', 'multiple_choice', 'true_false', 'text']:
+            kind = 'single_choice'
+        raw_options = item.get('options') or []
+        if isinstance(raw_options, str):
+            raw_options = [raw_options]
+        elif not isinstance(raw_options, list):
+            raw_options = []
+        options = []
+        correct_index = item.get('correct_index')
+        for index, option in enumerate(raw_options[:8]):
+            option_text = str(option or '').strip()
+            if option_text:
+                options.append({
+                    'optionText': option_text,
+                    'isCorrect': isinstance(correct_index, int) and not isinstance(correct_index, bool) and correct_index == index
+                })
+        if kind in ['single_choice', 'multiple_choice'] and len(options) < 2:
+            kind = 'text'
+            options = []
+        correct_text = str(item.get('correct_text_answer') or '').strip()
+        if kind == 'true_false' and isinstance(correct_index, int) and len(options) > correct_index:
+            correct_text = 'ha' if correct_index == 0 else 'yoq'
+        drafts.append({
+            'questionType': kind,
+            'questionText': question_text,
+            'points': 1,
+            'correctTextAnswer': correct_text,
+            'options': options
+        })
+    return drafts
+
+
+_WORD_JOBS = {}
+_WORD_JOBS_LOCK = threading.Lock()
+
+
+def _word_job_set(job_id: str, **values) -> None:
+    with _WORD_JOBS_LOCK:
+        job = _WORD_JOBS.get(job_id)
+        if job is not None:
+            job.update(values)
+
+
+def _run_word_import_job(job_id: str, system_prompt: str, source_text: str, model: str, url: str, api_key: str, fallback_title: str) -> None:
+    try:
+        source_questions = []
+        warnings = []
+        ai_title = ''
+        chunk_chars = int(os.getenv('GROQ_CHUNK_CHARS', '2000'))
+        chunks = _split_text_chunks(source_text, max_chars=chunk_chars)
+        _word_job_set(job_id, chunksTotal=len(chunks), chunksDone=0)
+
+        for chunk in chunks:
+            parsed = _groq_json_for_source(system_prompt, chunk, model, url, api_key)
+            if isinstance(parsed, dict):
+                if not ai_title:
+                    ai_title = str(parsed.get('title') or '').strip()
+                chunk_questions = parsed.get('questions') or []
+                if isinstance(chunk_questions, list):
+                    source_questions.extend(chunk_questions)
+                chunk_warnings = parsed.get('warnings') or []
+                if isinstance(chunk_warnings, list):
+                    warnings.extend(chunk_warnings)
+
+            drafts = _drafts_from_source_questions(source_questions)
+            _word_job_set(
+                job_id,
+                questions=drafts,
+                count=len(drafts),
+                warnings=[str(w)[:300] for w in warnings[:10]],
+                chunksDone=_WORD_JOBS.get(job_id, {}).get('chunksDone', 0) + 1,
+            )
+
+        drafts = _drafts_from_source_questions(source_questions)
+        if not source_questions or not drafts:
+            _word_job_set(job_id, status='error', error='Hujjatdan yaroqli savollar ajratilmadi.', questions=[], count=0)
+            return
+
+        if any(not any(option['isCorrect'] for option in question['options']) and question['questionType'] in ['single_choice', 'multiple_choice'] for question in drafts):
+            warnings.append('Ayrim savollarning to‘g‘ri javobi hujjatda aniq ko‘rsatilmagan. Ularni qo‘lda belgilang.')
+
+        _word_job_set(
+            job_id,
+            status='ready',
+            title=(ai_title or fallback_title or 'Word fayldan test')[:200],
+            questions=drafts,
+            warnings=[str(w)[:300] for w in warnings[:10]],
+            count=len(drafts),
+        )
+    except Exception as exc:
+        _word_job_set(job_id, status='error', error=str(exc))
+
+
 # ---------------------------------------------------------------- Word document -> AI question drafts
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
@@ -725,73 +827,51 @@ Eng ko‘pi bilan 80 ta savol qaytar. Savol yoki variantlar noaniq bo‘lsa, war
 
     model = (getattr(settings, 'GROQ_MODEL', '') or os.getenv('GROQ_MODEL', '') or 'openai/gpt-oss-120b').strip()
     url = (getattr(settings, 'GROQ_API_URL', '') or os.getenv('GROQ_API_URL', '') or 'https://api.groq.com/openai/v1/chat/completions').strip()
-    try:
-        parsed_chunks = [
-            _groq_json_for_source(system_prompt, chunk, model, url, api_key)
-            for chunk in _split_text_chunks(source_text, max_chars=int(os.getenv('GROQ_CHUNK_CHARS', '2000')))
-        ]
-    except ValueError as exc:
-        return err(str(exc), 502)
+    fallback_title = uploaded.name.rsplit('.', 1)[0]
+    job_id = secrets.token_hex(16)
 
-    source_questions = []
-    warnings = []
-    ai_title = ''
-    for parsed in parsed_chunks:
-        if not isinstance(parsed, dict):
-            continue
-        if not ai_title:
-            ai_title = str(parsed.get('title') or '').strip()
-        source_questions.extend(parsed.get('questions') or [])
-        chunk_warnings = parsed.get('warnings') or []
-        if isinstance(chunk_warnings, list):
-            warnings.extend(chunk_warnings)
+    with _WORD_JOBS_LOCK:
+        _WORD_JOBS[job_id] = {
+            'id': job_id,
+            'userId': u.id,
+            'status': 'processing',
+            'title': fallback_title[:200],
+            'questions': [],
+            'warnings': [],
+            'count': 0,
+            'chunksDone': 0,
+            'chunksTotal': 0,
+            'error': None,
+        }
 
-    if not source_questions:
-        return err('Hujjatdan test savollari topilmadi.')
-    drafts = []
-    for item in source_questions[:80]:
-        if not isinstance(item, dict):
-            continue
-        question_text = str(item.get('questionText') or '').strip()
-        if not question_text:
-            continue
-        kind = item.get('questionType')
-        if kind not in ['single_choice', 'multiple_choice', 'true_false', 'text']:
-            kind = 'single_choice'
-        raw_options = item.get('options') or []
-        options = []
-        correct_index = item.get('correct_index')
-        for index, option in enumerate(raw_options[:8]):
-            option_text = str(option or '').strip()
-            if option_text:
-                options.append({
-                    'optionText': option_text,
-                    'isCorrect': isinstance(correct_index, int) and correct_index == index
-                })
-        if kind in ['single_choice', 'multiple_choice'] and len(options) < 2:
-            kind = 'text'
-            options = []
-        correct_text = str(item.get('correct_text_answer') or '').strip()
-        if kind == 'true_false' and isinstance(correct_index, int) and len(options) > correct_index:
-            correct_text = 'ha' if correct_index == 0 else 'yoq'
-        drafts.append({
-            'questionType': kind,
-            'questionText': question_text,
-            'points': 1,
-            'correctTextAnswer': correct_text,
-            'options': options
-        })
+    worker = threading.Thread(
+        target=_run_word_import_job,
+        args=(job_id, system_prompt, source_text, model, url, api_key, fallback_title),
+        daemon=True,
+    )
+    worker.start()
 
-    if not drafts:
-        return err('Hujjatdan yaroqli savollar ajratilmadi.')
-    if any(not any(option['isCorrect'] for option in question['options']) and question['questionType'] in ['single_choice', 'multiple_choice'] for question in drafts):
-        warnings.append('Ayrim savollarning to‘g‘ri javobi hujjatda aniq ko‘rsatilmagan. Ularni qo‘lda belgilang.')
     return Response({
-        'title': (ai_title or uploaded.name.rsplit('.', 1)[0])[:200],
-        'questions': drafts,
-        'warnings': [str(w)[:300] for w in warnings[:10]],
-        'count': len(drafts)
-    })
+        'jobId': job_id,
+        'status': 'processing',
+        'statusUrl': f'/api/teacher/import-word/{job_id}',
+        'questions': [],
+        'warnings': [],
+        'count': 0,
+    }, status=202)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def teacher_import_word_status(r, job_id):
+    u, teacher = teacher_required(r)
+    if not u or not teacher:
+        return err('Ruxsat yo‘q.', 403)
+    with _WORD_JOBS_LOCK:
+        job = _WORD_JOBS.get(job_id)
+        if not job or job.get('userId') != u.id:
+            return err('Job topilmadi.', 404)
+        return Response(dict(job))
 
 # ---------------------------------------------------------------- teacher endpoints
 @api_view(['GET'])

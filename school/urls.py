@@ -21,6 +21,7 @@ urlpatterns = [
 
     path('teacher/meta', views.teacher_meta),
     path('teacher/import-word', views.teacher_import_word),
+    path('teacher/import-word/<str:job_id>', views.teacher_import_word_status),
     path('teacher/dashboard', views.teacher_dashboard),
     path('teacher/tests', views.teacher_tests_root),
     path('teacher/tests/<int:pk>', views.teacher_test_item),
