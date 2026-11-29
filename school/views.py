@@ -1,4 +1,4 @@
-import os, secrets, string, json
+import os, secrets, string, json, re, time
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from datetime import timedelta
 from django.utils import timezone
@@ -550,6 +550,99 @@ def _parse_json_content(content: str):
         raise
 
 
+def _retry_after_seconds(detail: str, exc=None) -> float:
+    match = re.search(r'try again in ([0-9.]+)s', detail or '')
+    if match:
+        return float(match.group(1)) + 1.0
+    if exc is not None and exc.headers.get('Retry-After'):
+        try:
+            return float(exc.headers.get('Retry-After'))
+        except (TypeError, ValueError):
+            pass
+    return float(os.getenv('GROQ_RETRY_SLEEP_SECONDS', '60'))
+
+
+def _split_text_chunks(text: str, max_chars: int = 3000):
+    chunks = []
+    current = ''
+    for line in (text or '').splitlines():
+        while len(line) > max_chars:
+            head = line[:max_chars]
+            line = line[max_chars:]
+            if current:
+                chunks.append(current)
+                current = ''
+            chunks.append(head)
+        if current and len(current) + 1 + len(line) > max_chars:
+            chunks.append(current)
+            current = line
+        else:
+            current = current + ('\n' if current else '') + line
+    if current:
+        chunks.append(current)
+    return chunks or [text]
+
+
+def _groq_json_for_source(system_prompt: str, source_text: str, model: str, url: str, api_key: str):
+    try:
+        max_tokens = max(256, int(os.getenv('GROQ_MAX_TOKENS', '2048')))
+    except (TypeError, ValueError):
+        max_tokens = 2048
+
+    payload = {
+        'model': model,
+        'temperature': 0,
+        'max_tokens': max_tokens,
+        'response_format': {'type': 'json_object'},
+        'messages': [
+            {'role': 'system', 'content': system_prompt},
+            {'role': 'user', 'content': 'Quyidagi Word hujjati qisminidan test savollarini ajrat:\n\n' + source_text}
+        ]
+    }
+
+    last_detail = ''
+    for attempt in range(4):
+        try:
+            request = Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+                headers={
+                    'Authorization': f'Bearer {api_key}',
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                    'User-Agent': 'school-test-system/1.0',
+                },
+                method='POST'
+            )
+            with urlopen(request, timeout=90) as response:
+                ai_data = json.loads(response.read().decode('utf-8'))
+            raw = ai_data['choices'][0]['message']['content']
+            return _parse_json_content(raw)
+        except HTTPError as exc:
+            try:
+                last_detail = exc.read().decode('utf-8')[:500]
+            except Exception:
+                last_detail = ''
+            if 'json_validate_failed' in last_detail:
+                payload.pop('response_format', None)
+                continue
+            if 'rate_limit_exceeded' in last_detail or exc.code == 429:
+                sleep_seconds = max(1.0, min(120.0, _retry_after_seconds(last_detail, exc)))
+                time.sleep(sleep_seconds)
+                payload['max_tokens'] = max(512, payload['max_tokens'] // 2)
+                continue
+            raise ValueError('AI xizmatida xatolik yuz berdi. ' + last_detail)
+        except json.JSONDecodeError:
+            payload.pop('response_format', None)
+            continue
+        except (URLError, TimeoutError):
+            raise ValueError('AI xizmatiga ulanib bo‘lmadi. Keyinroq qayta urinib ko‘ring.')
+        except Exception:
+            raise ValueError('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring.')
+
+    raise ValueError('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring. ' + last_detail)
+
+
 # ---------------------------------------------------------------- Word document -> AI question drafts
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
@@ -601,61 +694,28 @@ Eng ko‘pi bilan 80 ta savol qaytar. Savol yoki variantlar noaniq bo‘lsa, war
 
     model = (getattr(settings, 'GROQ_MODEL', '') or os.getenv('GROQ_MODEL', '') or 'openai/gpt-oss-120b').strip()
     url = (getattr(settings, 'GROQ_API_URL', '') or os.getenv('GROQ_API_URL', '') or 'https://api.groq.com/openai/v1/chat/completions').strip()
-    payload = {
-        'model': model,
-        'temperature': 0,
-        'max_tokens': 4096,
-        'response_format': {'type': 'json_object'},
-        'messages': [
-            {'role': 'system', 'content': system_prompt},
-            {'role': 'user', 'content': 'Quyidagi Word hujjatidan test savollarini ajrat:\n\n' + source_text}
+    try:
+        parsed_chunks = [
+            _groq_json_for_source(system_prompt, chunk, model, url, api_key)
+            for chunk in _split_text_chunks(source_text, max_chars=int(os.getenv('GROQ_CHUNK_CHARS', '3000')))
         ]
-    }
+    except ValueError as exc:
+        return err(str(exc), 502)
 
-    parsed = None
-    last_detail = ''
-    for attempt in range(2):
-        try:
-            request = Request(
-                url,
-                data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-                headers={
-                    'Authorization': f'Bearer {api_key}',
-                    'Content-Type': 'application/json',
-                    'Accept': 'application/json',
-                    'User-Agent': 'school-test-system/1.0',
-                },
-                method='POST'
-            )
-            with urlopen(request, timeout=90) as response:
-                ai_data = json.loads(response.read().decode('utf-8'))
-            raw = ai_data['choices'][0]['message']['content']
-            parsed = _parse_json_content(raw)
-            break
-        except HTTPError as exc:
-            try:
-                last_detail = exc.read().decode('utf-8')[:500]
-            except Exception:
-                last_detail = ''
-            if attempt == 0 and 'json_validate_failed' in last_detail:
-                payload.pop('response_format', None)
-                continue
-            return err('AI xizmatida xatolik yuz berdi. ' + last_detail, 502)
-        except json.JSONDecodeError:
-            if attempt == 0:
-                payload.pop('response_format', None)
-                continue
-            return err('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring.', 502)
-        except (URLError, TimeoutError):
-            return err('AI xizmatiga ulanib bo‘lmadi. Keyinroq qayta urinib ko‘ring.', 502)
-        except Exception:
-            return err('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring.', 502)
+    source_questions = []
+    warnings = []
+    ai_title = ''
+    for parsed in parsed_chunks:
+        if not isinstance(parsed, dict):
+            continue
+        if not ai_title:
+            ai_title = str(parsed.get('title') or '').strip()
+        source_questions.extend(parsed.get('questions') or [])
+        chunk_warnings = parsed.get('warnings') or []
+        if isinstance(chunk_warnings, list):
+            warnings.extend(chunk_warnings)
 
-    if parsed is None:
-        return err('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring.', 502)
-
-    source_questions = parsed.get('questions', [])
-    if not isinstance(source_questions, list) or not source_questions:
+    if not source_questions:
         return err('Hujjatdan test savollari topilmadi.')
     drafts = []
     for item in source_questions[:80]:
@@ -693,13 +753,10 @@ Eng ko‘pi bilan 80 ta savol qaytar. Savol yoki variantlar noaniq bo‘lsa, war
 
     if not drafts:
         return err('Hujjatdan yaroqli savollar ajratilmadi.')
-    warnings = parsed.get('warnings', [])
-    if not isinstance(warnings, list):
-        warnings = []
     if any(not any(option['isCorrect'] for option in question['options']) and question['questionType'] in ['single_choice', 'multiple_choice'] for question in drafts):
         warnings.append('Ayrim savollarning to‘g‘ri javobi hujjatda aniq ko‘rsatilmagan. Ularni qo‘lda belgilang.')
     return Response({
-        'title': str(parsed.get('title') or uploaded.name.rsplit('.', 1)[0])[:200],
+        'title': (ai_title or uploaded.name.rsplit('.', 1)[0])[:200],
         'questions': drafts,
         'warnings': [str(w)[:300] for w in warnings[:10]],
         'count': len(drafts)
