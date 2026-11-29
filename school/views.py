@@ -584,6 +584,34 @@ def _split_text_chunks(text: str, max_chars: int = 2000):
     return chunks or [text]
 
 
+def _fallback_json_from_text(source_text: str):
+    questions = []
+    current = None
+    for line in (source_text or '').splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        question_match = re.match(r'^\d{1,3}\.\s+\S', line)
+        if question_match:
+            if current:
+                questions.append(current)
+            current = {'questionText': line, 'options': [], 'correct_index': None, 'questionType': 'single_choice'}
+            continue
+        option_match = re.match(r'^([A-Ea-eA-Яа-я])\s*[).]\s*(.+)', line)
+        if current is not None and option_match:
+            current['options'].append(option_match.group(2).strip())
+            continue
+        if current is not None:
+            current['questionText'] += ' ' + line
+    if current:
+        questions.append(current)
+    for question in questions:
+        if len(question['options']) < 2:
+            question['questionType'] = 'text'
+            question['options'] = []
+    return {'title': '', 'questions': questions, 'warnings': ['AI JSON xatosi sababli fayl matni oddiy bo‘laklarga ajratildi. To‘g‘ri javoblarni qo‘lda belgilang.']}
+
+
 def _groq_json_for_source(system_prompt: str, source_text: str, model: str, url: str, api_key: str):
     try:
         max_tokens = max(256, int(os.getenv('GROQ_MAX_TOKENS', '1024')))
@@ -594,7 +622,6 @@ def _groq_json_for_source(system_prompt: str, source_text: str, model: str, url:
         'model': model,
         'temperature': 0,
         'max_tokens': max_tokens,
-        'response_format': {'type': 'json_object'},
         'messages': [
             {'role': 'system', 'content': system_prompt},
             {'role': 'user', 'content': 'Quyidagi Word hujjati qisminidan test savollarini ajrat:\n\n' + source_text}
@@ -641,6 +668,9 @@ def _groq_json_for_source(system_prompt: str, source_text: str, model: str, url:
         except Exception:
             raise ValueError('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring.')
 
+    fallback = _fallback_json_from_text(source_text)
+    if fallback['questions']:
+        return fallback
     raise ValueError('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring. ' + last_detail)
 
 
