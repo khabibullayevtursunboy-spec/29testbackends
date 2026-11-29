@@ -32,6 +32,7 @@ urlpatterns = [
     path('teacher/violations', views.teacher_violations),
     path('teacher/violations/<int:pk>/review', views.review_violation),
     path('teacher/profile', views.teacher_profile),
+    path('teacher/student-login-lock', views.teacher_student_login_lock),
 
     path('admin/dashboard', views.admin_dashboard),
     path('admin/teachers', views.admin_teachers),

@@ -1,6 +1,6 @@
 import os, secrets, string, json, re, time, threading
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from datetime import timedelta
+from datetime import timedelta, datetime
 from django.utils import timezone
 from django.db import transaction
 from django.db.models import Count, Avg, Q, Min, Max
@@ -37,6 +37,33 @@ def user_payload(u):
                 'subjectNames': t.subject_names, 'assignedClasses': t.assigned_classes,
                 'bio': t.bio, 'phone': t.phone}
     return {'role': 'admin', 'fullName': u.full_name}
+
+
+def _student_login_lock_key(student_id: int) -> str:
+    return f'student_login_lock_until_{student_id}'
+
+
+def _student_login_lock_minutes() -> int:
+    setting = Setting.objects.filter(key='student_login_lock_minutes').first()
+    try:
+        return max(0, int(setting.value)) if setting and setting.value.strip() else 25
+    except (AttributeError, TypeError, ValueError):
+        return 25
+
+
+def _student_login_locked(student_id: int):
+    setting = Setting.objects.filter(key=_student_login_lock_key(student_id)).first()
+    if not setting or not setting.value:
+        return None
+    try:
+        locked_until = datetime.fromisoformat(setting.value.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    if timezone.is_naive(locked_until):
+        locked_until = timezone.make_aware(locked_until)
+    if locked_until > timezone.now():
+        return locked_until
+    return None
 
 
 def token_for(u):
@@ -296,6 +323,14 @@ def student_login(r):
                  password_hash=make_password(secrets.token_urlsafe(24)))
         u.save()
         st = Student.objects.create(user=u, first_name=fn, last_name=ln, school_class=cls, student_code=code)
+    locked_until = _student_login_locked(st.id)
+    if locked_until:
+        retry_after = max(1, int((locked_until - timezone.now()).total_seconds()))
+        return Response({
+            'error': f'Login {_student_login_lock_minutes()} daqiqaga yopilgan. {locked_until.strftime("%H:%M")} da qayta urinib ko‘ring.',
+            'lockedUntil': locked_until.isoformat(),
+            'retryAfterSeconds': retry_after,
+        }, status=423)
     u = st.user
     return Response({'token': token_for(u), 'user': user_payload(u)})
 
@@ -397,7 +432,14 @@ def submit_attempt(r, attempt_id):
         return err('Urinish topilmadi.', 403)
     grade_attempt(a)
     result = TestResult.objects.get(attempt=a)
+    lock_minutes = _student_login_lock_minutes()
+    locked_until = timezone.now() + timedelta(minutes=lock_minutes)
+    Setting.objects.update_or_create(
+        key=_student_login_lock_key(a.student_id),
+        defaults={'value': locked_until.isoformat()},
+    )
     return Response({'success': True, 'message': 'Test muvaffaqiyatli yakunlandi.',
+                     'loginLockMinutes': lock_minutes, 'loginLockedUntil': locked_until.isoformat(),
                      'result': {'totalQuestions': result.total_questions, 'correctCount': result.correct_count,
                                 'wrongCount': result.wrong_count, 'earnedPoints': result.earned_points,
                                 'maxPoints': result.max_points, 'percentage': result.percentage,
@@ -1213,6 +1255,27 @@ def review_violation(r, pk):
         return err('Ruxsat yo‘q.', 403)
     Violation.objects.filter(id=pk, teacher=t).update(reviewed_by_teacher=True)
     return Response({'updated': True})
+
+
+@api_view(['GET', 'PUT', 'PATCH'])
+@permission_classes([IsAuthenticated])
+def teacher_student_login_lock(r):
+    u, teacher = teacher_required(r)
+    if not u or not teacher:
+        return err('Ruxsat yo‘q.', 403)
+    if r.method == 'GET':
+        return Response({'studentLoginLockMinutes': _student_login_lock_minutes()})
+
+    raw_minutes = r.data.get('studentLoginLockMinutes', r.data.get('minutes', _student_login_lock_minutes()))
+    try:
+        minutes = int(raw_minutes)
+    except (TypeError, ValueError):
+        return err('Daqiqa butun son bo‘lishi kerak.')
+    if minutes < 0 or minutes > 1440:
+        return err('Daqiqa 0 dan 1440 gacha bo‘lishi kerak.')
+    Setting.objects.update_or_create(key='student_login_lock_minutes', defaults={'value': str(minutes)})
+    log('teacher', u.full_name, 'update_student_login_lock', str(minutes))
+    return Response({'studentLoginLockMinutes': minutes, 'updated': True})
 
 
 @api_view(['PUT'])
