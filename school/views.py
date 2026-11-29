@@ -4,6 +4,7 @@ from datetime import timedelta
 from django.utils import timezone
 from django.db import transaction
 from django.db.models import Count, Avg, Q, Min, Max
+from django.conf import settings
 from django.http import JsonResponse
 from django.views.decorators.http import require_http_methods
 from django.contrib.auth.hashers import make_password, check_password
@@ -549,9 +550,9 @@ def teacher_import_word(r):
     if uploaded.size > 15 * 1024 * 1024:
         return err('Fayl hajmi 15 MB dan oshmasligi kerak.')
 
-    api_key = os.getenv('OPENAI_API_KEY', '').strip()
+    api_key = (getattr(settings, 'GROQ_API_KEY', '') or os.getenv('GROQ_API_KEY', '')).strip()
     if not api_key:
-        return err('AI xizmati sozlanmagan. Administrator Render muhitiga OPENAI_API_KEY qo‘shishi kerak.', 503)
+        return err('AI xizmati sozlanmagan. Administrator `GROQ_API_KEY`ni qo‘shishi kerak.', 503)
 
     try:
         document = Document(BytesIO(uploaded.read()))
@@ -582,8 +583,10 @@ Savol matnida raqam va matnni saqla. Variantlarni asl tartibida saqla.
 Agar hujjatda bir nechta test to‘plami bo‘lsa, savollarni tartib bilan ajrat.
 Eng ko‘pi bilan 80 ta savol qaytar. Savol yoki variantlar noaniq bo‘lsa, warnings ga yoz; taxmin qilma."""
 
+    model = (getattr(settings, 'GROQ_MODEL', '') or os.getenv('GROQ_MODEL', '') or 'openai/gpt-oss-120b').strip()
+    url = (getattr(settings, 'GROQ_API_URL', '') or os.getenv('GROQ_API_URL', '') or 'https://api.groq.com/openai/v1/chat/completions').strip()
     payload = {
-        'model': 'gpt-4o-mini',
+        'model': model,
         'temperature': 0,
         'response_format': {'type': 'json_object'},
         'messages': [
@@ -594,9 +597,14 @@ Eng ko‘pi bilan 80 ta savol qaytar. Savol yoki variantlar noaniq bo‘lsa, war
 
     try:
         request = Request(
-            'https://api.openai.com/v1/chat/completions',
+            url,
             data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-            headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'},
+            headers={
+                'Authorization': f'Bearer {api_key}',
+                'Content-Type': 'application/json',
+                'Accept': 'application/json',
+                'User-Agent': 'school-test-system/1.0',
+            },
             method='POST'
         )
         with urlopen(request, timeout=90) as response:

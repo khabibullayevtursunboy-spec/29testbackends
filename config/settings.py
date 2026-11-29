@@ -6,6 +6,23 @@ import dj_database_url
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+
+def _load_dotenv() -> None:
+    env_path = BASE_DIR / '.env'
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding='utf-8').splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, value = line.split('=', 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        os.environ.setdefault(key, value)
+
+
+_load_dotenv()
+
 SECRET_KEY = os.getenv('SECRET_KEY', 'dev-only-change-me')
 DEBUG = os.getenv('DEBUG', 'True').lower() == 'true'
 
@@ -81,13 +98,22 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
+GROQ_API_KEY = os.getenv('GROQ_API_KEY', '')
+GROQ_MODEL = os.getenv('GROQ_MODEL', 'openai/gpt-oss-120b')
+GROQ_API_URL = os.getenv('GROQ_API_URL', 'https://api.groq.com/openai/v1/chat/completions')
+
 # ---------- CORS / CSRF ----------
 FRONTEND_ORIGINS = [
     'https://29m.vercel.app',
 ]
 _extra = [x.strip() for x in os.getenv('CORS_EXTRA_ORIGINS', '').split(',') if x.strip()]
+_env_origins = [x.strip() for x in os.getenv('CORS_ALLOWED_ORIGINS', '').split(',') if x.strip()]
+_local_origins = [
+    'http://localhost:5173', 'http://127.0.0.1:5173',
+    'http://localhost:3000', 'http://127.0.0.1:3000',
+]
 
-CORS_ALLOWED_ORIGINS = FRONTEND_ORIGINS + _extra
+CORS_ALLOWED_ORIGINS = list(dict.fromkeys(FRONTEND_ORIGINS + _env_origins + _extra + _local_origins))
 CORS_ALLOW_HEADERS = [
     'accept',
     'authorization',
