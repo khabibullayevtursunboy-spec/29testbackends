@@ -551,9 +551,10 @@ def _parse_json_content(content: str):
 
 
 def _retry_after_seconds(detail: str, exc=None) -> float:
-    match = re.search(r'try again in ([0-9.]+)s', detail or '')
+    match = re.search(r'try again in ([0-9.]+)(ms|s)', detail or '')
     if match:
-        return float(match.group(1)) + 1.0
+        value = float(match.group(1))
+        return (value / 1000.0 if match.group(2) == 'ms' else value) + 0.1
     if exc is not None and exc.headers.get('Retry-After'):
         try:
             return float(exc.headers.get('Retry-After'))
@@ -562,7 +563,7 @@ def _retry_after_seconds(detail: str, exc=None) -> float:
     return float(os.getenv('GROQ_RETRY_SLEEP_SECONDS', '60'))
 
 
-def _split_text_chunks(text: str, max_chars: int = 3000):
+def _split_text_chunks(text: str, max_chars: int = 2000):
     chunks = []
     current = ''
     for line in (text or '').splitlines():
@@ -585,7 +586,7 @@ def _split_text_chunks(text: str, max_chars: int = 3000):
 
 def _groq_json_for_source(system_prompt: str, source_text: str, model: str, url: str, api_key: str):
     try:
-        max_tokens = max(256, int(os.getenv('GROQ_MAX_TOKENS', '2048')))
+        max_tokens = max(256, int(os.getenv('GROQ_MAX_TOKENS', '1024')))
     except (TypeError, ValueError):
         max_tokens = 2048
 
@@ -697,7 +698,7 @@ Eng ko‘pi bilan 80 ta savol qaytar. Savol yoki variantlar noaniq bo‘lsa, war
     try:
         parsed_chunks = [
             _groq_json_for_source(system_prompt, chunk, model, url, api_key)
-            for chunk in _split_text_chunks(source_text, max_chars=int(os.getenv('GROQ_CHUNK_CHARS', '3000')))
+            for chunk in _split_text_chunks(source_text, max_chars=int(os.getenv('GROQ_CHUNK_CHARS', '2000')))
         ]
     except ValueError as exc:
         return err(str(exc), 502)
