@@ -591,7 +591,7 @@ def _fallback_json_from_text(source_text: str):
         line = line.strip()
         if not line:
             continue
-        question_match = re.match(r'^\d{1,3}\.\s+\S', line)
+        question_match = re.match(r'^\d{1,3}\.\s*(?!\d)\S', line)
         if question_match:
             if current:
                 questions.append(current)
