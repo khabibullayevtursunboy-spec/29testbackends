@@ -106,8 +106,8 @@ GROQ_API_URL = os.getenv('GROQ_API_URL', 'https://api.groq.com/openai/v1/chat/co
 FRONTEND_ORIGINS = [
     'https://29m.vercel.app',
 ]
-_extra = [x.strip() for x in os.getenv('CORS_EXTRA_ORIGINS', '').split(',') if x.strip()]
-_env_origins = [x.strip() for x in os.getenv('CORS_ALLOWED_ORIGINS', '').split(',') if x.strip()]
+_extra = [x.strip().rstrip('/') for x in os.getenv('CORS_EXTRA_ORIGINS', '').split(',') if x.strip()]
+_env_origins = [x.strip().rstrip('/') for x in os.getenv('CORS_ALLOWED_ORIGINS', '').split(',') if x.strip()]
 _local_origins = [
     'http://localhost:5173', 'http://127.0.0.1:5173',
     'http://localhost:3000', 'http://127.0.0.1:3000',
