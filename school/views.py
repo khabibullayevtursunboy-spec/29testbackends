@@ -534,6 +534,22 @@ def _dash_payload(t):
 
 
 
+def _parse_json_content(content: str):
+    content = (content or '').strip()
+    if content.startswith('```'):
+        content = content.strip('`')
+        if content.lower().startswith('json'):
+            content = content[4:].strip()
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        start = content.find('{')
+        end = content.rfind('}')
+        if start != -1 and end != -1 and end > start:
+            return json.loads(content[start:end + 1])
+        raise
+
+
 # ---------------------------------------------------------------- Word document -> AI question drafts
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
@@ -579,7 +595,7 @@ Aks holda correct_index null bo‘lsin va warnings ichida o‘qituvchi javoblarn
 Natijani faqat JSON ko‘rinishida qaytar:
 {"title":"...","questions":[{"questionText":"...","options":["A...","B...","C...","D..."],"correct_index":0,"questionType":"single_choice"}],"warnings":[]}
 questionType faqat single_choice, multiple_choice, true_false yoki text bo‘lsin.
-Savol matnida raqam va matnni saqla. Variantlarni asl tartibida saqla.
+Savol matnida raqam va matnni saqla. Savol matnini asl tilida saqla. Variantlarni asl tartibida saqla.
 Agar hujjatda bir nechta test to‘plami bo‘lsa, savollarni tartib bilan ajrat.
 Eng ko‘pi bilan 80 ta savol qaytar. Savol yoki variantlar noaniq bo‘lsa, warnings ga yoz; taxmin qilma."""
 
@@ -588,6 +604,7 @@ Eng ko‘pi bilan 80 ta savol qaytar. Savol yoki variantlar noaniq bo‘lsa, war
     payload = {
         'model': model,
         'temperature': 0,
+        'max_tokens': 4096,
         'response_format': {'type': 'json_object'},
         'messages': [
             {'role': 'system', 'content': system_prompt},
@@ -595,31 +612,46 @@ Eng ko‘pi bilan 80 ta savol qaytar. Savol yoki variantlar noaniq bo‘lsa, war
         ]
     }
 
-    try:
-        request = Request(
-            url,
-            data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-            headers={
-                'Authorization': f'Bearer {api_key}',
-                'Content-Type': 'application/json',
-                'Accept': 'application/json',
-                'User-Agent': 'school-test-system/1.0',
-            },
-            method='POST'
-        )
-        with urlopen(request, timeout=90) as response:
-            ai_data = json.loads(response.read().decode('utf-8'))
-        raw = ai_data['choices'][0]['message']['content']
-        parsed = json.loads(raw)
-    except HTTPError as exc:
+    parsed = None
+    last_detail = ''
+    for attempt in range(2):
         try:
-            detail = exc.read().decode('utf-8')[:500]
+            request = Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+                headers={
+                    'Authorization': f'Bearer {api_key}',
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                    'User-Agent': 'school-test-system/1.0',
+                },
+                method='POST'
+            )
+            with urlopen(request, timeout=90) as response:
+                ai_data = json.loads(response.read().decode('utf-8'))
+            raw = ai_data['choices'][0]['message']['content']
+            parsed = _parse_json_content(raw)
+            break
+        except HTTPError as exc:
+            try:
+                last_detail = exc.read().decode('utf-8')[:500]
+            except Exception:
+                last_detail = ''
+            if attempt == 0 and 'json_validate_failed' in last_detail:
+                payload.pop('response_format', None)
+                continue
+            return err('AI xizmatida xatolik yuz berdi. ' + last_detail, 502)
+        except json.JSONDecodeError:
+            if attempt == 0:
+                payload.pop('response_format', None)
+                continue
+            return err('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring.', 502)
+        except (URLError, TimeoutError):
+            return err('AI xizmatiga ulanib bo‘lmadi. Keyinroq qayta urinib ko‘ring.', 502)
         except Exception:
-            detail = ''
-        return err('AI xizmatida xatolik yuz berdi. ' + detail, 502)
-    except (URLError, TimeoutError):
-        return err('AI xizmatiga ulanib bo‘lmadi. Keyinroq qayta urinib ko‘ring.', 502)
-    except Exception:
+            return err('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring.', 502)
+
+    if parsed is None:
         return err('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring.', 502)
 
     source_questions = parsed.get('questions', [])
