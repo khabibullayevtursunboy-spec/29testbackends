@@ -1,6 +1,6 @@
 import os, secrets, string, json, re, time, threading
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from datetime import timedelta, datetime
+from datetime import timedelta
 from django.utils import timezone
 from django.db import transaction
 from django.db.models import Count, Avg, Q, Min, Max
@@ -37,33 +37,6 @@ def user_payload(u):
                 'subjectNames': t.subject_names, 'assignedClasses': t.assigned_classes,
                 'bio': t.bio, 'phone': t.phone}
     return {'role': 'admin', 'fullName': u.full_name}
-
-
-def _student_login_lock_key(student_id: int) -> str:
-    return f'student_login_lock_until_{student_id}'
-
-
-def _student_login_lock_minutes() -> int:
-    setting = Setting.objects.filter(key='student_login_lock_minutes').first()
-    try:
-        return max(0, int(setting.value)) if setting and setting.value.strip() else 25
-    except (AttributeError, TypeError, ValueError):
-        return 25
-
-
-def _student_login_locked(student_id: int):
-    setting = Setting.objects.filter(key=_student_login_lock_key(student_id)).first()
-    if not setting or not setting.value:
-        return None
-    try:
-        locked_until = datetime.fromisoformat(setting.value.replace('Z', '+00:00'))
-    except ValueError:
-        return None
-    if timezone.is_naive(locked_until):
-        locked_until = timezone.make_aware(locked_until)
-    if locked_until > timezone.now():
-        return locked_until
-    return None
 
 
 def token_for(u):
@@ -323,14 +296,6 @@ def student_login(r):
                  password_hash=make_password(secrets.token_urlsafe(24)))
         u.save()
         st = Student.objects.create(user=u, first_name=fn, last_name=ln, school_class=cls, student_code=code)
-    locked_until = _student_login_locked(st.id)
-    if locked_until:
-        retry_after = max(1, int((locked_until - timezone.now()).total_seconds()))
-        return Response({
-            'error': f'Login {_student_login_lock_minutes()} daqiqaga yopilgan. {locked_until.strftime("%H:%M")} da qayta urinib ko‘ring.',
-            'lockedUntil': locked_until.isoformat(),
-            'retryAfterSeconds': retry_after,
-        }, status=423)
     u = st.user
     return Response({'token': token_for(u), 'user': user_payload(u)})
 
@@ -362,14 +327,6 @@ def start_test(r, test_id):
     if not u:
         return err('Ruxsat yo‘q.', 403)
     st = Student.objects.get(user=u)
-    locked_until = _student_login_locked(st.id)
-    if locked_until:
-        retry_after = max(1, int((locked_until - timezone.now()).total_seconds()))
-        return Response({
-            'error': f'Login {_student_login_lock_minutes()} daqiqaga yopilgan. {locked_until.strftime("%H:%M")} da qayta urinib ko‘ring.',
-            'lockedUntil': locked_until.isoformat(),
-            'retryAfterSeconds': retry_after,
-        }, status=423)
     try:
         t = Test.objects.select_related('teacher', 'subject').get(id=test_id, school_class=st.school_class)
     except Exception:
@@ -440,14 +397,7 @@ def submit_attempt(r, attempt_id):
         return err('Urinish topilmadi.', 403)
     grade_attempt(a)
     result = TestResult.objects.get(attempt=a)
-    lock_minutes = _student_login_lock_minutes()
-    locked_until = timezone.now() + timedelta(minutes=lock_minutes)
-    Setting.objects.update_or_create(
-        key=_student_login_lock_key(a.student_id),
-        defaults={'value': locked_until.isoformat()},
-    )
     return Response({'success': True, 'message': 'Test muvaffaqiyatli yakunlandi.',
-                     'loginLockMinutes': lock_minutes, 'loginLockedUntil': locked_until.isoformat(),
                      'result': {'totalQuestions': result.total_questions, 'correctCount': result.correct_count,
                                 'wrongCount': result.wrong_count, 'earnedPoints': result.earned_points,
                                 'maxPoints': result.max_points, 'percentage': result.percentage,
@@ -641,7 +591,7 @@ def _fallback_json_from_text(source_text: str):
         line = line.strip()
         if not line:
             continue
-        question_match = re.match(r'^\d{1,3}\.\s*(?!\d)\S', line)
+        question_match = re.match(r'^\d{1,3}\.\s+\S', line)
         if question_match:
             if current:
                 questions.append(current)
@@ -662,70 +612,66 @@ def _fallback_json_from_text(source_text: str):
     return {'title': '', 'questions': questions, 'warnings': ['AI JSON xatosi sababli fayl matni oddiy bo‘laklarga ajratildi. To‘g‘ri javoblarni qo‘lda belgilang.']}
 
 
-def _gemini_generate_json(system_prompt: str, source_text: str, api_key: str):
-    model = (os.getenv('GEMINI_MODEL', '') or 'gemini-2.0-flash').strip()
-    base_url = (os.getenv('GEMINI_API_URL', '') or 'https://generativelanguage.googleapis.com/v1beta').rstrip('/')
-    url = f"{base_url}/models/{model}:generateContent?key={api_key}"
-    full_prompt = system_prompt + "\n\nQuyidagi Word hujjati matnidan test savollarini ajrat (faqat JSON):\n\n" + source_text
-    payload = {
-        'contents': [{'parts': [{'text': full_prompt}]}],
-        'generationConfig': {'temperature': 0, 'maxOutputTokens': 8192, 'responseMimeType': 'application/json'},
-    }
+def _groq_json_for_source(system_prompt: str, source_text: str, model: str, url: str, api_key: str):
     try:
-        req = Request(url, data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-                      headers={'Content-Type': 'application/json', 'User-Agent': 'school-test-system/1.0'}, method='POST')
-        with urlopen(req, timeout=120) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
-        candidates = data.get('candidates') or []
-        if not candidates:
-            raise ValueError('Gemini javob bermadi.')
-        parts = (candidates[0].get('content') or {}).get('parts') or []
-        raw = ''.join(p.get('text', '') for p in parts if isinstance(p, dict))
-        if not raw.strip():
-            raise ValueError('Gemini bo\'sh javob qaytardi.')
-        return _parse_json_content(raw)
-    except HTTPError as exc:
-        try:
-            detail = exc.read().decode('utf-8')[:400]
-        except Exception:
-            detail = ''
-        raise ValueError('Gemini xatosi: ' + (detail or str(exc)))
-    except Exception as exc:
-        if isinstance(exc, ValueError):
-            raise
-        raise ValueError('Gemini bilan ulanishda xatolik: ' + str(exc)[:300])
-
-
-def _groq_verify_json(system_prompt: str, gemini_json_text: str, api_key: str):
-    model = (getattr(settings, 'GROQ_MODEL', '') or os.getenv('GROQ_MODEL', '') or 'openai/gpt-oss-120b').strip()
-    url = (getattr(settings, 'GROQ_API_URL', '') or os.getenv('GROQ_API_URL', '') or 'https://api.groq.com/openai/v1/chat/completions').strip()
-    try:
-        max_tokens = max(256, int(os.getenv('GROQ_MAX_TOKENS', '2048')))
+        max_tokens = max(256, int(os.getenv('GROQ_MAX_TOKENS', '1024')))
     except (TypeError, ValueError):
         max_tokens = 2048
-    verify_prompt = (
-        "Quyidagi JSON test savollari to'plamini tekshir va to'g'rila. Agar variantlar bitta matnga yopishgan bo'lsa, alohida options massiviga ajrat. "
-        "Faqat to'g'ri JSON qaytar (title, questions, warnings). Boshqa matn yozma.\n\nJSON:\n" + gemini_json_text
-    )
+
     payload = {
         'model': model,
         'temperature': 0,
         'max_tokens': max_tokens,
         'messages': [
             {'role': 'system', 'content': system_prompt},
-            {'role': 'user', 'content': verify_prompt},
+            {'role': 'user', 'content': 'Quyidagi Word hujjati qisminidan test savollarini ajrat:\n\n' + source_text}
         ]
     }
-    try:
-        req = Request(url, data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-                      headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json',
-                               'Accept': 'application/json', 'User-Agent': 'school-test-system/1.0'}, method='POST')
-        with urlopen(req, timeout=90) as resp:
-            ai_data = json.loads(resp.read().decode('utf-8'))
-        raw = ai_data['choices'][0]['message']['content']
-        return _parse_json_content(raw)
-    except Exception:
-        return None
+
+    last_detail = ''
+    for attempt in range(4):
+        try:
+            request = Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+                headers={
+                    'Authorization': f'Bearer {api_key}',
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                    'User-Agent': 'school-test-system/1.0',
+                },
+                method='POST'
+            )
+            with urlopen(request, timeout=90) as response:
+                ai_data = json.loads(response.read().decode('utf-8'))
+            raw = ai_data['choices'][0]['message']['content']
+            return _parse_json_content(raw)
+        except HTTPError as exc:
+            try:
+                last_detail = exc.read().decode('utf-8')[:500]
+            except Exception:
+                last_detail = ''
+            if 'json_validate_failed' in last_detail:
+                payload.pop('response_format', None)
+                continue
+            if 'rate_limit_exceeded' in last_detail or exc.code == 429:
+                sleep_seconds = max(1.0, min(120.0, _retry_after_seconds(last_detail, exc)))
+                time.sleep(sleep_seconds)
+                payload['max_tokens'] = max(512, payload['max_tokens'] // 2)
+                continue
+            raise ValueError('AI xizmatida xatolik yuz berdi. ' + last_detail)
+        except json.JSONDecodeError:
+            payload.pop('response_format', None)
+            continue
+        except (URLError, TimeoutError):
+            raise ValueError('AI xizmatiga ulanib bo‘lmadi. Keyinroq qayta urinib ko‘ring.')
+        except Exception:
+            raise ValueError('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring.')
+
+    fallback = _fallback_json_from_text(source_text)
+    if fallback['questions']:
+        return fallback
+    raise ValueError('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring. ' + last_detail)
 
 
 def _drafts_from_source_questions(source_questions) -> list:
@@ -746,33 +692,19 @@ def _drafts_from_source_questions(source_questions) -> list:
             raw_options = []
         options = []
         correct_index = item.get('correct_index')
-        for option in raw_options[:8]:
+        for index, option in enumerate(raw_options[:8]):
             option_text = str(option or '').strip()
-            if not option_text:
-                continue
-            # If AI returned "A) foo B) bar" inside one element, split it
-            parts = _split_inline_options_blob(option_text)
-            if len(parts) >= 2:
-                for ptxt in parts:
-                    options.append({'optionText': ptxt, 'isCorrect': False})
-            else:
-                options.append({'optionText': option_text, 'isCorrect': False})
-        # Apply correct_index if valid
-        if isinstance(correct_index, int) and not isinstance(correct_index, bool) and 0 <= correct_index < len(options):
-            for i, o in enumerate(options):
-                o['isCorrect'] = (i == correct_index)
+            if option_text:
+                options.append({
+                    'optionText': option_text,
+                    'isCorrect': isinstance(correct_index, int) and not isinstance(correct_index, bool) and correct_index == index
+                })
         if kind in ['single_choice', 'multiple_choice'] and len(options) < 2:
             kind = 'text'
             options = []
         correct_text = str(item.get('correct_text_answer') or '').strip()
-        if kind == 'true_false' and isinstance(correct_index, int) and 0 <= correct_index <= 1 and len(options) >= 2:
-            # try to infer from options if possible; otherwise keep as is
-            if options and options[0].get('isCorrect'):
-                correct_text = 'ha'
-            elif len(options) > 1 and options[1].get('isCorrect'):
-                correct_text = 'yoq'
-            else:
-                correct_text = correct_text or ('ha' if correct_index == 0 else 'yoq')
+        if kind == 'true_false' and isinstance(correct_index, int) and len(options) > correct_index:
+            correct_text = 'ha' if correct_index == 0 else 'yoq'
         drafts.append({
             'questionType': kind,
             'questionText': question_text,
@@ -794,59 +726,50 @@ def _word_job_set(job_id: str, **values) -> None:
             job.update(values)
 
 
-def _run_word_import_job(job_id: str, system_prompt: str, source_text: str, fallback_title: str) -> None:
+def _run_word_import_job(job_id: str, system_prompt: str, source_text: str, model: str, url: str, api_key: str, fallback_title: str) -> None:
     try:
-        gemini_key = (os.getenv('GEMINI_API_KEY', '') or '').strip()
-        groq_key = (getattr(settings, 'GROQ_API_KEY', '') or os.getenv('GROQ_API_KEY', '') or '').strip()
+        source_questions = []
         warnings = []
         ai_title = ''
-        if not gemini_key:
-            _word_job_set(job_id, status='error', error="GEMINI_API_KEY sozlanmagan (.env ga qo'shing).")
-            return
-        _word_job_set(job_id, chunksTotal=1, chunksDone=0)
-        try:
-            parsed = _gemini_generate_json(system_prompt, source_text, gemini_key)
-        except Exception as exc:
-            _word_job_set(job_id, status='error', error=str(exc))
-            return
-        if not isinstance(parsed, dict):
-            _word_job_set(job_id, status='error', error="Gemini noto'g'ri format qaytardi.")
-            return
-        ai_title = str(parsed.get('title') or '').strip()
-        chunk_warnings = parsed.get('warnings') or []
-        if isinstance(chunk_warnings, list):
-            warnings.extend([str(w) for w in chunk_warnings])
-        if groq_key:
-            try:
-                groq_out = _groq_verify_json(system_prompt, json.dumps(parsed, ensure_ascii=False), groq_key)
-                if isinstance(groq_out, dict) and groq_out.get('questions'):
-                    parsed = groq_out
-                    gw = groq_out.get('warnings') or []
-                    if isinstance(gw, list):
-                        warnings.extend([str(w) for w in gw])
-                    warnings.append("Groq tekshiruvi qo'llandi.")
-                else:
-                    warnings.append("Groq tekshiruvi o'tkazib yuborildi (javob yaroqsiz).")
-            except Exception:
-                warnings.append("Groq tekshiruvi o'tkazib yuborildi.")
-        else:
-            warnings.append("GROQ_API_KEY yo'q: faqat Gemini natijasi ishlatiladi.")
-        source_questions = parsed.get('questions') or []
-        if not isinstance(source_questions, list):
-            source_questions = []
+        chunk_chars = int(os.getenv('GROQ_CHUNK_CHARS', '2000'))
+        chunks = _split_text_chunks(source_text, max_chars=chunk_chars)
+        _word_job_set(job_id, chunksTotal=len(chunks), chunksDone=0)
+
+        for chunk in chunks:
+            parsed = _groq_json_for_source(system_prompt, chunk, model, url, api_key)
+            if isinstance(parsed, dict):
+                if not ai_title:
+                    ai_title = str(parsed.get('title') or '').strip()
+                chunk_questions = parsed.get('questions') or []
+                if isinstance(chunk_questions, list):
+                    source_questions.extend(chunk_questions)
+                chunk_warnings = parsed.get('warnings') or []
+                if isinstance(chunk_warnings, list):
+                    warnings.extend(chunk_warnings)
+
+            drafts = _drafts_from_source_questions(source_questions)
+            _word_job_set(
+                job_id,
+                questions=drafts,
+                count=len(drafts),
+                warnings=[str(w)[:300] for w in warnings[:10]],
+                chunksDone=_WORD_JOBS.get(job_id, {}).get('chunksDone', 0) + 1,
+            )
+
         drafts = _drafts_from_source_questions(source_questions)
-        _word_job_set(job_id, chunksDone=1)
-        if not drafts:
+        if not source_questions or not drafts:
             _word_job_set(job_id, status='error', error='Hujjatdan yaroqli savollar ajratilmadi.', questions=[], count=0)
             return
-        if any((not any(opt.get('isCorrect') for opt in q.get('options', []))) and q.get('questionType') in ['single_choice', 'multiple_choice'] for q in drafts):
-            warnings.append("Ayrim savollarning to'g'ri javobi aniq emas. Qo'lda belgilang.")
+
+        if any(not any(option['isCorrect'] for option in question['options']) and question['questionType'] in ['single_choice', 'multiple_choice'] for question in drafts):
+            warnings.append('Ayrim savollarning to‘g‘ri javobi hujjatda aniq ko‘rsatilmagan. Ularni qo‘lda belgilang.')
+
         _word_job_set(
             job_id,
             status='ready',
             title=(ai_title or fallback_title or 'Word fayldan test')[:200],
             questions=drafts,
-            warnings=[str(w)[:300] for w in warnings[:12]],
+            warnings=[str(w)[:300] for w in warnings[:10]],
             count=len(drafts),
         )
     except Exception as exc:
@@ -892,16 +815,15 @@ def teacher_import_word(r):
         source_text = source_text[:70000]
 
     system_prompt = """Sen maktab test hujjatlarini strukturaga ajratuvchi yordamchisan.
-Faqat hujjatda bor savollarni ajrat. Yangi savol yoki variant to'qima.
-
-MUHIM QOIDALAR:
-- Har bir savol uchun "options" alohida massivda bo'lsin. Variantlarni bitta matnga yopishtirma. Masalan "A) ... B) ..." bitta element bo'lmasin; har biri alohida: ["A) ...", "B) ..."] yoki faqat matnlar.
-- Wordda variantlar bir qatorda, bir nechta bo'shliq bilan yoki ketma-ket yozilgan bo'lsa ham, ularni alohida optionlarga ajrat.
-- Javob kaliti aniq bo'lsa (A/B/C/D, "Javob: A", belgilangan) correct_index = 0-based (options ro'yxati tartibida). Yo'q bo'lsa null va warnings ga "To'g'ri javobni qo'lda belgilang" degan izoh qo'sh.
-- Matn va tartibni asl tilida saqla. Eng ko'pi 80 ta savol.
-- Faqat JSON qaytar:
-{"title":"","questions":[{"questionText":"...","options":["...","..."],"correct_index":null,"questionType":"single_choice"}],"warnings":[]}
-questionType: single_choice | multiple_choice | true_false | text."""
+Faqat hujjatda bor savollarni ajrat. Yangi savol yoki variant to‘qima.
+Javob kaliti hujjatda aniq ko‘rsatilgan bo‘lsa, shundagina correct_index ber.
+Aks holda correct_index null bo‘lsin va warnings ichida o‘qituvchi javoblarni belgilashi kerakligini yoz.
+Natijani faqat JSON ko‘rinishida qaytar:
+{"title":"...","questions":[{"questionText":"...","options":["A...","B...","C...","D..."],"correct_index":0,"questionType":"single_choice"}],"warnings":[]}
+questionType faqat single_choice, multiple_choice, true_false yoki text bo‘lsin.
+Savol matnida raqam va matnni saqla. Savol matnini asl tilida saqla. Variantlarni asl tartibida saqla.
+Agar hujjatda bir nechta test to‘plami bo‘lsa, savollarni tartib bilan ajrat.
+Eng ko‘pi bilan 80 ta savol qaytar. Savol yoki variantlar noaniq bo‘lsa, warnings ga yoz; taxmin qilma."""
 
     model = (getattr(settings, 'GROQ_MODEL', '') or os.getenv('GROQ_MODEL', '') or 'openai/gpt-oss-120b').strip()
     url = (getattr(settings, 'GROQ_API_URL', '') or os.getenv('GROQ_API_URL', '') or 'https://api.groq.com/openai/v1/chat/completions').strip()
@@ -924,7 +846,7 @@ questionType: single_choice | multiple_choice | true_false | text."""
 
     worker = threading.Thread(
         target=_run_word_import_job,
-        args=(job_id, system_prompt, source_text, fallback_title),
+        args=(job_id, system_prompt, source_text, model, url, api_key, fallback_title),
         daemon=True,
     )
     worker.start()
@@ -1291,27 +1213,6 @@ def review_violation(r, pk):
         return err('Ruxsat yo‘q.', 403)
     Violation.objects.filter(id=pk, teacher=t).update(reviewed_by_teacher=True)
     return Response({'updated': True})
-
-
-@api_view(['GET', 'PUT', 'PATCH'])
-@permission_classes([IsAuthenticated])
-def teacher_student_login_lock(r):
-    u, teacher = teacher_required(r)
-    if not u or not teacher:
-        return err('Ruxsat yo‘q.', 403)
-    if r.method == 'GET':
-        return Response({'studentLoginLockMinutes': _student_login_lock_minutes()})
-
-    raw_minutes = r.data.get('studentLoginLockMinutes', r.data.get('minutes', _student_login_lock_minutes()))
-    try:
-        minutes = int(raw_minutes)
-    except (TypeError, ValueError):
-        return err('Daqiqa butun son bo‘lishi kerak.')
-    if minutes < 0 or minutes > 1440:
-        return err('Daqiqa 0 dan 1440 gacha bo‘lishi kerak.')
-    Setting.objects.update_or_create(key='student_login_lock_minutes', defaults={'value': str(minutes)})
-    log('teacher', u.full_name, 'update_student_login_lock', str(minutes))
-    return Response({'studentLoginLockMinutes': minutes, 'updated': True})
 
 
 @api_view(['PUT'])
