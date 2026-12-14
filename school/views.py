@@ -104,12 +104,19 @@ def grade_attempt(a, terminated=False, reason=''):
             ans = StudentAnswer.objects.create(attempt=a, question=q)
         ok = False
         if q.question_type in ['single_choice', 'multiple_choice']:
-            expected = sorted(q.options.filter(is_correct=True).values_list('id', flat=True))
+            if getattr(q, 'has_dual_variant', False):
+                vg = int(getattr(ans, 'assigned_variant_group', 1) or 1)
+                if vg == 2:
+                    expected = sorted(q.options.filter(variant_group=2, is_correct=True).values_list('id', flat=True))
+                else:
+                    expected = sorted(q.options.filter(variant_group=1, is_correct=True).values_list('id', flat=True))
+            else:
+                expected = sorted(q.options.filter(is_correct=True).values_list('id', flat=True))
             actual = sorted(set(ans.selected_option_ids or []))
             ok = bool(expected) and expected == actual
         else:
             expected = [x.strip().lower() for x in q.correct_text_answer.split('|') if x.strip()]
-            actual = ans.text_answer.strip().lower()
+            actual = (ans.text_answer or '').strip().lower()
             ok = bool(actual and actual in expected)
         ans.is_correct = ok
         ans.earned_points = q.points if ok else 0
@@ -344,10 +351,17 @@ def start_test(r, test_id):
     questions = []
     saved = []
     for q in t.questions.prefetch_related('options').order_by('order_index', 'id'):
+        if getattr(q, 'has_dual_variant', False):
+            import random
+            vg = random.choice([1, 2])
+            StudentAnswer.objects.update_or_create(attempt=a, question=q, defaults={'assigned_variant_group': vg})
+            opts_qs = q.options.filter(variant_group=vg).order_by('order_index', 'id')
+        else:
+            opts_qs = q.options.all().order_by('variant_group', 'order_index', 'id')
         questions.append({'id': q.id, 'orderIndex': q.order_index, 'questionType': q.question_type,
-                          'questionText': q.question_text, 'points': q.points,
+                          'questionText': q.question_text, 'points': q.points, 'hasDualVariant': bool(getattr(q, 'has_dual_variant', False)),
                           'options': [{'id': o.id, 'optionText': o.option_text, 'orderIndex': o.order_index}
-                                      for o in q.options.all()]})
+                                      for o in opts_qs]})
     for an in a.answers.all():
         saved.append({'questionId': an.question_id, 'selectedOptionIds': an.selected_option_ids,
                       'textAnswer': an.text_answer, 'isFlagged': an.is_flagged})
@@ -457,11 +471,15 @@ def teacher_test_detail(r, pk):
         return err('Test topilmadi.', 404)
     qs = []
     for q in x.questions.prefetch_related('options').order_by('order_index', 'id'):
+        opts = []
+        for o in q.options.all().order_by('variant_group', 'order_index', 'id'):
+            opts.append({'id': o.id, 'optionText': o.option_text, 'isCorrect': o.is_correct,
+                         'orderIndex': o.order_index, 'variantGroup': getattr(o, 'variant_group', 1)})
         qs.append({'id': q.id, 'orderIndex': q.order_index, 'questionType': q.question_type,
                    'questionText': q.question_text, 'points': q.points,
                    'correctTextAnswer': q.correct_text_answer,
-                   'options': [{'id': o.id, 'optionText': o.option_text, 'isCorrect': o.is_correct,
-                                'orderIndex': o.order_index} for o in q.options.all()]})
+                   'hasDualVariant': bool(getattr(q, 'has_dual_variant', False)),
+                   'options': opts})
     return Response({'test': test_json(x), 'questions': qs})
 
 
@@ -501,10 +519,14 @@ def save_test(r, pk=None):
             qq = Question.objects.create(test=x, order_index=i, question_type=q.get('questionType', 'single_choice'),
                                          question_text=str(q.get('questionText', '')),
                                          points=max(1, int(q.get('points', 1))),
-                                         correct_text_answer=str(q.get('correctTextAnswer', '')))
+                                         correct_text_answer=str(q.get('correctTextAnswer', '')),
+                                         has_dual_variant=bool(q.get('hasDualVariant') or q.get('has_dual_variant')))
             for j, o in enumerate(q.get('options', [])):
+                vg = int(o.get('variantGroup') or o.get('variant_group') or 1)
+                if vg not in (1, 2):
+                    vg = 1
                 AnswerOption.objects.create(question=qq, option_text=str(o.get('optionText', '')),
-                                            is_correct=bool(o.get('isCorrect')), order_index=j)
+                                            is_correct=bool(o.get('isCorrect')), order_index=j, variant_group=vg)
     return Response({'testId': x.id})
 
 
