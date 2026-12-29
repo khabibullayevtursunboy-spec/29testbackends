@@ -359,7 +359,8 @@ def start_test(r, test_id):
         else:
             opts_qs = q.options.all().order_by('variant_group', 'order_index', 'id')
         questions.append({'id': q.id, 'orderIndex': q.order_index, 'questionType': q.question_type,
-                          'questionText': q.question_text, 'points': q.points, 'hasDualVariant': bool(getattr(q, 'has_dual_variant', False)),
+                          'questionText': q.question_text, 'image': getattr(q, 'image', '') or '',
+                          'points': q.points, 'hasDualVariant': bool(getattr(q, 'has_dual_variant', False)),
                           'options': [{'id': o.id, 'optionText': o.option_text, 'orderIndex': o.order_index}
                                       for o in opts_qs]})
     for an in a.answers.all():
@@ -476,7 +477,8 @@ def teacher_test_detail(r, pk):
             opts.append({'id': o.id, 'optionText': o.option_text, 'isCorrect': o.is_correct,
                          'orderIndex': o.order_index, 'variantGroup': getattr(o, 'variant_group', 1)})
         qs.append({'id': q.id, 'orderIndex': q.order_index, 'questionType': q.question_type,
-                   'questionText': q.question_text, 'points': q.points,
+                   'questionText': q.question_text, 'image': getattr(q, 'image', '') or '',
+                   'points': q.points,
                    'correctTextAnswer': q.correct_text_answer,
                    'hasDualVariant': bool(getattr(q, 'has_dual_variant', False)),
                    'options': opts})
@@ -518,6 +520,7 @@ def save_test(r, pk=None):
         for i, q in enumerate(questions):
             qq = Question.objects.create(test=x, order_index=i, question_type=q.get('questionType', 'single_choice'),
                                          question_text=str(q.get('questionText', '')),
+                                         image=str(q.get('image', '') or ''),
                                          points=max(1, int(q.get('points', 1))),
                                          correct_text_answer=str(q.get('correctTextAnswer', '')),
                                          has_dual_variant=bool(q.get('hasDualVariant') or q.get('has_dual_variant')))
@@ -809,8 +812,9 @@ def teacher_import_word(r):
     uploaded = r.FILES.get('file')
     if not uploaded:
         return err('Word fayl tanlanmagan.')
-    if not uploaded.name.lower().endswith('.docx'):
-        return err('Hozircha faqat .docx formatidagi Word fayllari qo‘llab-quvvatlanadi.')
+    name_lower = (uploaded.name or '').lower()
+    if not (name_lower.endswith('.docx') or name_lower.endswith('.doc')):
+        return err('Faqat .doc yoki .docx formatidagi Word fayllari qabul qilinadi.')
     if uploaded.size > 15 * 1024 * 1024:
         return err('Fayl hajmi 15 MB dan oshmasligi kerak.')
 
@@ -818,8 +822,35 @@ def teacher_import_word(r):
     if not api_key:
         return err('AI xizmati sozlanmagan. Administrator `GROQ_API_KEY`ni qo‘shishi kerak.', 503)
 
+    raw_bytes = uploaded.read()
+    name_lower = (uploaded.name or '').lower()
     try:
-        document = Document(BytesIO(uploaded.read()))
+        if name_lower.endswith('.doc') and not name_lower.endswith('.docx'):
+            # .doc (eski Word) -> .docx (Windows + MS Word orqali)
+            import subprocess, tempfile, os as _os, shutil as _sh
+            tmp_dir = tempfile.mkdtemp()
+            src_path = _os.path.join(tmp_dir, 'input.doc')
+            dst_path = _os.path.join(tmp_dir, 'input.docx')
+            with open(src_path, 'wb') as f:
+                f.write(raw_bytes)
+            ps = r'''
+$ErrorActionPreference = "Stop"
+$word = New-Object -ComObject Word.Application
+$word.Visible = $false
+$doc = $word.Documents.Open("SRC")
+$doc.SaveAs([ref]"DST", [ref]16)
+$doc.Close()
+$word.Quit()
+'''.replace('SRC', src_path.replace("'", "''")).replace('DST', dst_path.replace("'", "''"))
+            try:
+                subprocess.run(['powershell', '-NoProfile', '-Command', ps], check=True, capture_output=True, timeout=60)
+                with open(dst_path, 'rb') as f:
+                    raw_bytes = f.read()
+            except Exception:
+                _sh.rmtree(tmp_dir, ignore_errors=True)
+                return err('.doc faylni o`qib bo`lmadi. Iltimos faylni Word da ochib .docx formatida qayta saqlang yoki .docx yuklang.')
+            _sh.rmtree(tmp_dir, ignore_errors=True)
+        document = Document(BytesIO(raw_bytes))
         chunks = [p.text.strip() for p in document.paragraphs if p.text.strip()]
         for table in document.tables:
             for row in table.rows:
@@ -829,7 +860,7 @@ def teacher_import_word(r):
                     chunks.append(line)
         source_text = '\n'.join(chunks).strip()
     except Exception:
-        return err('Word faylni o‘qib bo‘lmadi. Fayl buzilmagan .docx ekanini tekshiring.')
+        return err('Word faylni o`qib bo`lmadi. Fayl buzilmagan .doc/.docx ekanini tekshiring.')
 
     if len(source_text) < 30:
         return err('Hujjat ichidan yetarli matn topilmadi.')
