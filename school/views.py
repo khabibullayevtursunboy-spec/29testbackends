@@ -565,6 +565,276 @@ def save_test(r, pk=None):
     return Response({'testId': x.id})
 
 
+def _dash_payload(t):
+    tests = Test.objects.filter(teacher=t)
+    results = TestResult.objects.filter(teacher=t)
+    avg = round(results.aggregate(v=Avg('percentage'))['v'] or 0, 1)
+    participants = results.values('student').distinct().count()
+    class_stats = []
+    for row in results.values('school_class__name').annotate(avg=Avg('percentage'), cnt=Count('id')):
+        a = round(row['avg'] or 0, 1)
+        class_stats.append({'class_name': row['school_class__name'], 'avg_percentage': a,
+                            'submissions': row['cnt']})
+    grades = [{'grade': g, 'count': results.filter(grade=g).count()} for g in ['5', '4', '3', '2']]
+    return {
+        'stats': {'totalTests': tests.count(), 'activeTests': tests.filter(status='active').count(),
+                  'archivedTests': tests.filter(status='archived').count(),
+                  'finishedTests': results.values('test').distinct().count(),
+                  'totalStudents': participants, 'totalParticipants': participants,
+                  'totalSubmissions': results.count(), 'averagePercentage': avg, 'avgPercentage': avg},
+        'recentTests': [test_json(x) for x in tests.select_related('subject', 'school_class', 'teacher').order_by(
+            '-created_at')[:5]],
+        'classStats': class_stats,
+        'gradeDistribution': grades,
+    }
+
+
+
+
+def _parse_json_content(content: str):
+    content = (content or '').strip()
+    if content.startswith('```'):
+        content = content.strip('`')
+        if content.lower().startswith('json'):
+            content = content[4:].strip()
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        start = content.find('{')
+        end = content.rfind('}')
+        if start != -1 and end != -1 and end > start:
+            return json.loads(content[start:end + 1])
+        raise
+
+
+def _retry_after_seconds(detail: str, exc=None) -> float:
+    match = re.search(r'try again in ([0-9.]+)(ms|s)', detail or '')
+    if match:
+        value = float(match.group(1))
+        return (value / 1000.0 if match.group(2) == 'ms' else value) + 0.1
+    if exc is not None and exc.headers.get('Retry-After'):
+        try:
+            return float(exc.headers.get('Retry-After'))
+        except (TypeError, ValueError):
+            pass
+    return float(os.getenv('GROQ_RETRY_SLEEP_SECONDS', '60'))
+
+
+def _split_text_chunks(text: str, max_chars: int = 2000):
+    chunks = []
+    current = ''
+    for line in (text or '').splitlines():
+        while len(line) > max_chars:
+            head = line[:max_chars]
+            line = line[max_chars:]
+            if current:
+                chunks.append(current)
+                current = ''
+            chunks.append(head)
+        if current and len(current) + 1 + len(line) > max_chars:
+            chunks.append(current)
+            current = line
+        else:
+            current = current + ('\n' if current else '') + line
+    if current:
+        chunks.append(current)
+    return chunks or [text]
+
+
+def _fallback_json_from_text(source_text: str):
+    questions = []
+    current = None
+    for line in (source_text or '').splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        question_match = re.match(r'^\d{1,3}\.\s+\S', line)
+        if question_match:
+            if current:
+                questions.append(current)
+            current = {'questionText': line, 'options': [], 'correct_index': None, 'questionType': 'single_choice'}
+            continue
+        option_match = re.match(r'^([A-Ea-eA-Яа-я])\s*[).]\s*(.+)', line)
+        if current is not None and option_match:
+            current['options'].append(option_match.group(2).strip())
+            continue
+        if current is not None:
+            current['questionText'] += ' ' + line
+    if current:
+        questions.append(current)
+    for question in questions:
+        if len(question['options']) < 2:
+            question['questionType'] = 'text'
+            question['options'] = []
+    return {'title': '', 'questions': questions, 'warnings': ['AI JSON xatosi sababli fayl matni oddiy bo‘laklarga ajratildi. To‘g‘ri javoblarni qo‘lda belgilang.']}
+
+
+def _groq_json_for_source(system_prompt: str, source_text: str, model: str, url: str, api_key: str):
+    try:
+        max_tokens = max(256, int(os.getenv('GROQ_MAX_TOKENS', '1024')))
+    except (TypeError, ValueError):
+        max_tokens = 2048
+
+    payload = {
+        'model': model,
+        'temperature': 0,
+        'max_tokens': max_tokens,
+        'messages': [
+            {'role': 'system', 'content': system_prompt},
+            {'role': 'user', 'content': 'Quyidagi Word hujjati qisminidan test savollarini ajrat:\n\n' + source_text}
+        ]
+    }
+
+    last_detail = ''
+    for attempt in range(4):
+        try:
+            request = Request(
+                url,
+                data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+                headers={
+                    'Authorization': f'Bearer {api_key}',
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                    'User-Agent': 'school-test-system/1.0',
+                },
+                method='POST'
+            )
+            with urlopen(request, timeout=90) as response:
+                ai_data = json.loads(response.read().decode('utf-8'))
+            raw = ai_data['choices'][0]['message']['content']
+            return _parse_json_content(raw)
+        except HTTPError as exc:
+            try:
+                last_detail = exc.read().decode('utf-8')[:500]
+            except Exception:
+                last_detail = ''
+            if 'json_validate_failed' in last_detail:
+                payload.pop('response_format', None)
+                continue
+            if 'rate_limit_exceeded' in last_detail or exc.code == 429:
+                sleep_seconds = max(1.0, min(120.0, _retry_after_seconds(last_detail, exc)))
+                time.sleep(sleep_seconds)
+                payload['max_tokens'] = max(512, payload['max_tokens'] // 2)
+                continue
+            raise ValueError('AI xizmatida xatolik yuz berdi. ' + last_detail)
+        except json.JSONDecodeError:
+            payload.pop('response_format', None)
+            continue
+        except (URLError, TimeoutError):
+            raise ValueError('AI xizmatiga ulanib bo‘lmadi. Keyinroq qayta urinib ko‘ring.')
+        except Exception:
+            raise ValueError('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring.')
+
+    fallback = _fallback_json_from_text(source_text)
+    if fallback['questions']:
+        return fallback
+    raise ValueError('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring. ' + last_detail)
+
+
+def _drafts_from_source_questions(source_questions) -> list:
+    drafts = []
+    for item in source_questions[:80]:
+        if not isinstance(item, dict):
+            continue
+        question_text = str(item.get('questionText') or '').strip()
+        if not question_text:
+            continue
+        kind = item.get('questionType')
+        if kind not in ['single_choice', 'multiple_choice', 'true_false', 'text']:
+            kind = 'single_choice'
+        raw_options = item.get('options') or []
+        if isinstance(raw_options, str):
+            raw_options = [raw_options]
+        elif not isinstance(raw_options, list):
+            raw_options = []
+        options = []
+        correct_index = item.get('correct_index')
+        for index, option in enumerate(raw_options[:8]):
+            option_text = str(option or '').strip()
+            if option_text:
+                options.append({
+                    'optionText': option_text,
+                    'isCorrect': isinstance(correct_index, int) and not isinstance(correct_index, bool) and correct_index == index
+                })
+        if kind in ['single_choice', 'multiple_choice'] and len(options) < 2:
+            kind = 'text'
+            options = []
+        correct_text = str(item.get('correct_text_answer') or '').strip()
+        if kind == 'true_false' and isinstance(correct_index, int) and len(options) > correct_index:
+            correct_text = 'ha' if correct_index == 0 else 'yoq'
+        drafts.append({
+            'questionType': kind,
+            'questionText': question_text,
+            'points': 1,
+            'correctTextAnswer': correct_text,
+            'options': options
+        })
+    return drafts
+
+
+_WORD_JOBS = {}
+_WORD_JOBS_LOCK = threading.Lock()
+
+
+def _word_job_set(job_id: str, **values) -> None:
+    with _WORD_JOBS_LOCK:
+        job = _WORD_JOBS.get(job_id)
+        if job is not None:
+            job.update(values)
+
+
+def _run_word_import_job(job_id: str, system_prompt: str, source_text: str, model: str, url: str, api_key: str, fallback_title: str) -> None:
+    try:
+        source_questions = []
+        warnings = []
+        ai_title = ''
+        chunk_chars = int(os.getenv('GROQ_CHUNK_CHARS', '2000'))
+        chunks = _split_text_chunks(source_text, max_chars=chunk_chars)
+        _word_job_set(job_id, chunksTotal=len(chunks), chunksDone=0)
+
+        for chunk in chunks:
+            parsed = _groq_json_for_source(system_prompt, chunk, model, url, api_key)
+            if isinstance(parsed, dict):
+                if not ai_title:
+                    ai_title = str(parsed.get('title') or '').strip()
+                chunk_questions = parsed.get('questions') or []
+                if isinstance(chunk_questions, list):
+                    source_questions.extend(chunk_questions)
+                chunk_warnings = parsed.get('warnings') or []
+                if isinstance(chunk_warnings, list):
+                    warnings.extend(chunk_warnings)
+
+            drafts = _drafts_from_source_questions(source_questions)
+            _word_job_set(
+                job_id,
+                questions=drafts,
+                count=len(drafts),
+                warnings=[str(w)[:300] for w in warnings[:10]],
+                chunksDone=_WORD_JOBS.get(job_id, {}).get('chunksDone', 0) + 1,
+            )
+
+        drafts = _drafts_from_source_questions(source_questions)
+        if not source_questions or not drafts:
+            _word_job_set(job_id, status='error', error='Hujjatdan yaroqli savollar ajratilmadi.', questions=[], count=0)
+            return
+
+        if any(not any(option['isCorrect'] for option in question['options']) and question['questionType'] in ['single_choice', 'multiple_choice'] for question in drafts):
+            warnings.append('Ayrim savollarning to‘g‘ri javobi hujjatda aniq ko‘rsatilmagan. Ularni qo‘lda belgilang.')
+
+        _word_job_set(
+            job_id,
+            status='ready',
+            title=(ai_title or fallback_title or 'Word fayldan test')[:200],
+            questions=drafts,
+            warnings=[str(w)[:300] for w in warnings[:10]],
+            count=len(drafts),
+        )
+    except Exception as exc:
+        _word_job_set(job_id, status='error', error=str(exc))
+
+
+# ---------------------------------------------------------------- Word document -> AI question drafts
+
 # ---------------------------------------------------------------- Word document -> AI question drafts
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
@@ -598,11 +868,46 @@ def teacher_import_word(r):
             media_dir=os.path.join(media_root, 'question_images'),
             media_url_prefix=media_url,
         )
-        # make image urls absolute for frontend
+        # Word ichidagi rasmlarni Supabase Storage'ga yuklash (DEBUG=False bo'lsa /media/ ishlamaydi)
+        from .supabase_storage import is_configured, upload_bytes, public_url
+        if is_configured():
+            local_dir = os.path.join(media_root, 'question_images')
+            for _q in (parsed.get('questions') or []):
+                for key in ('image', 'image_url', 'image_path', 'extra_images'):
+                    val = _q.get(key)
+                    if not val:
+                        continue
+                    items = val if isinstance(val, list) else [val]
+                    out = []
+                    for it in items:
+                        if not isinstance(it, str) or not it.startswith('/'):
+                            out.append(it)
+                            continue
+                        fname = os.path.basename(it)
+                        fpath = os.path.join(local_dir, fname)
+                        if not os.path.exists(fpath):
+                            out.append(r.build_absolute_uri(it))
+                            continue
+                        with open(fpath, 'rb') as fh:
+                            data = fh.read()
+                        ct = 'image/png'
+                        ext = os.path.splitext(fname)[1].lower()
+                        ct = {'.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
+                              '.webp': 'image/webp', '.gif': 'image/gif'}.get(ext, ct)
+                        try:
+                            spath = f"test_pending/{secrets.token_hex(8)}{ext or '.png'}"
+                            out.append(upload_bytes(data, spath, content_type=ct, upsert=True))
+                        except Exception:
+                            out.append(r.build_absolute_uri(it))
+                    _q[key] = out if isinstance(val, list) else (out[0] if out else '')
+        else:
+            for _q in (parsed.get('questions') or []):
+                img = _q.get('image')
+                if img and isinstance(img, str) and img.startswith('/'):
+                    _q['image'] = r.build_absolute_uri(img)
         for _q in (parsed.get('questions') or []):
-            img = _q.get('image')
-            if img and isinstance(img, str) and img.startswith('/'):
-                _q['image'] = r.build_absolute_uri(img)
+            if _q.get('image_url') and not _q.get('image'):
+                _q['image'] = _q['image_url']
     except Exception as e:
         return err(str(e) or 'Word faylni o`qib bo`lmadi.')
 

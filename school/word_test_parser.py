@@ -13,7 +13,7 @@ from docx.table import Table
 
 QUESTION_RE = re.compile(r'^\s*(\d{1,3})[\.\)]\s*(\S.*)?$')
 # option marker inside text (inline or line start). Supports Latin/Cyrillic A-D/E
-OPT_MARK_RE = re.compile(r'(?:^|(?<=[\s\t]))([A-Fa-f?-??-?])\s*[\)\.]\s+')
+OPT_MARK_RE = re.compile(r'(?:^|(?<=[\s\t]))([A-Fa-f\u0410-\u0415\u0430-\u0435])\s*[\)\.]\s+')
 
 
 def _norm_space(text: str) -> str:
@@ -255,7 +255,7 @@ def _split_options_from_text(text: str) -> List[Tuple[str, str, int, int]]:
     for i, m in enumerate(matches):
         label = m.group(1).upper()
         # normalize Cyrillic to Latin A-E where common
-        cmap = {'?': 'A', '?': 'B', '?': 'C', '?': 'D', '?': 'E', '?': 'A', '?': 'B', '?': 'C', '?': 'D', '?': 'E'}
+        cmap = {'\u0410':'A', '\u0412':'B', '\u0421':'C', '\u0414':'D', '\u0415':'E', '\u0430':'A', '\u0432':'B', '\u0441':'C', '\u0434':'D', '\u0435':'E'}
         label = cmap.get(label, label)
         start = m.end()
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
@@ -280,7 +280,7 @@ def _line_option(line: _Line) -> Optional[Tuple[str, str]]:
     if not m:
         return None
     label = m.group(1).upper()
-    cmap = {'?': 'A', '?': 'B', '?': 'C', '?': 'D', '?': 'E'}
+    cmap = {'\u0410':'A', '\u0412':'B', '\u0421':'C', '\u0414':'D', '\u0415':'E', '\u0430':'A', '\u0432':'B', '\u0441':'C', '\u0434':'D', '\u0435':'E'}
     label = cmap.get(label, label)
     return label, (m.group(2) or '').strip()
 
