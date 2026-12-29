@@ -4,5 +4,10 @@ from .models import User
 class SchoolJWTAuthentication(JWTAuthentication):
     def get_user(self, validated_token):
         uid=validated_token.get('uid')
-        try:return User.objects.get(id=uid,is_active=True)
-        except User.DoesNotExist:raise AuthenticationFailed('Foydalanuvchi topilmadi yoki bloklangan.')
+        try:
+            user=User.objects.get(id=uid,is_active=True)
+        except User.DoesNotExist:
+            raise AuthenticationFailed('Foydalanuvchi topilmadi yoki bloklangan.')
+        if user.role=='teacher' and not user.is_approved:
+            raise AuthenticationFailed('Hisob hali tasdiqlanmagan.')
+        return user

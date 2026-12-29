@@ -1,4 +1,5 @@
 import os
+import secrets
 from datetime import timedelta
 from pathlib import Path
 
@@ -23,8 +24,10 @@ def _load_dotenv() -> None:
 
 _load_dotenv()
 
-SECRET_KEY = os.getenv('SECRET_KEY', 'dev-only-change-me')
-DEBUG = os.getenv('DEBUG', 'True').lower() == 'true'
+DEBUG = os.getenv('DEBUG', 'False').lower() == 'true'
+SECRET_KEY = os.getenv('SECRET_KEY') or ('dev-only-' + secrets.token_urlsafe(32) if DEBUG else '')
+if not SECRET_KEY:
+    raise RuntimeError('SECRET_KEY environment variable is required when DEBUG=False')
 
 # ---------- HOSTS ----------
 ALLOWED_HOSTS = [

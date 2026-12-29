@@ -20,6 +20,34 @@ from .models import *
 
 
 # ---------------------------------------------------------------- helpers
+import threading as _threading
+_LOGIN_ATTEMPTS = {}
+_LOGIN_ATTEMPTS_LOCK = _threading.Lock()
+
+
+def _rate_limit(key: str, max_attempts: int = 12, window_seconds: int = 300) -> bool:
+    import time as _time
+    now = _time.time()
+    with _LOGIN_ATTEMPTS_LOCK:
+        hits = [t for t in _LOGIN_ATTEMPTS.get(key, []) if now - t < window_seconds]
+        if len(hits) >= max_attempts:
+            _LOGIN_ATTEMPTS[key] = hits
+            return False
+        hits.append(now)
+        _LOGIN_ATTEMPTS[key] = hits
+        if len(_LOGIN_ATTEMPTS) > 5000:
+            for k in list(_LOGIN_ATTEMPTS):
+                if not [t for t in _LOGIN_ATTEMPTS[k] if now - t < window_seconds]:
+                    del _LOGIN_ATTEMPTS[k]
+        return True
+
+
+def _client_key(r, label: str) -> str:
+    xff = r.META.get('HTTP_X_FORWARDED_FOR', '')
+    ip = xff.split(',')[0].strip() if xff else (r.META.get('REMOTE_ADDR') or 'unknown')
+    return f"{label}:{ip}"
+
+
 def err(msg, code=400):
     return Response({'error': msg}, status=code)
 
@@ -185,18 +213,23 @@ def admin_status(r):
 
 @api_view(['POST'])
 def admin_claim(r):
-    if User.objects.filter(role='admin').exists():
-        return err('Administrator paroli allaqachon o‘rnatilgan.', 409)
-    p = str(r.data.get('password', ''))
-    if len(p) < 8:
-        return err('Parol kamida 8 ta belgidan iborat bo‘lishi kerak.')
-    u = User(username='admin', role='admin', full_name='Administrator', password_hash=make_password(p))
-    u.save()
+    if not _rate_limit(_client_key(r, 'admin_claim'), 10):
+        return err('Juda ko??~p urinish. Keyinroq qayta urinib ko??~ring.', 429)
+    with transaction.atomic():
+        if User.objects.filter(role='admin').exists():
+            return err('Administrator paroli allaqachon o??~rnatilgan.', 409)
+        p = str(r.data.get('password', ''))
+        if len(p) < 8:
+            return err('Parol kamida 8 ta belgidan iborat bo??~lishi kerak.')
+        u = User(username='admin', role='admin', full_name='Administrator', password_hash=make_password(p))
+        u.save()
     return Response({'token': token_for(u), 'user': user_payload(u)})
 
 
 @api_view(['POST'])
 def admin_login(r):
+    if not _rate_limit(_client_key(r, 'admin_login'), 12):
+        return err('Juda ko`p urinish. Keyinroq qayta urinib ko`ring.', 429)
     p = str(r.data.get('password', ''))
     u = User.objects.filter(role='admin', is_active=True).first()
     if not u or not check_password(p, u.password_hash):
@@ -260,6 +293,8 @@ def teacher_register(r):
 
 @api_view(['POST'])
 def teacher_login(r):
+    if not _rate_limit(_client_key(r, 'teacher_login') + ':' + str(r.data.get('username', ''))[:100], 15):
+        return err('Juda ko`p urinish. Keyinroq qayta urinib ko`ring.', 429)
     username = str(r.data.get('username', '')).strip().lower()
     password = str(r.data.get('password', ''))
 
@@ -280,6 +315,8 @@ def teacher_login(r):
     })
 @api_view(['POST'])
 def student_login(r):
+    if not _rate_limit(_client_key(r, 'student_login'), 40):
+        return err('Juda ko`p urinish. Keyinroq qayta urinib ko`ring.', 429)
     fn = str(r.data.get('firstName', '')).strip()
     ln = str(r.data.get('lastName', '')).strip()
     code = str(r.data.get('studentCode', '')).strip().upper()
@@ -292,11 +329,15 @@ def student_login(r):
     st = Student.objects.filter(student_code__iexact=code).first() if code else None
     if st and (st.first_name.lower() != fn.lower() or st.last_name.lower() != ln.lower()
                or st.school_class_id != cls.id):
-        return err('O‘quvchi kodi boshqa o‘quvchiga tegishli.', 403)
+        return err('O??~quvchi kodi boshqa o??~quvchiga tegishli.', 403)
+    if not st and not code:
+        existing = Student.objects.filter(first_name__iexact=fn, last_name__iexact=ln, school_class=cls).first()
+        if existing:
+            return err('Bu o??~quvchi allaqachon ro??~yxatdan o??~tgan. Individual o??~quvchi kodingizni kiriting.', 403)
     if not st:
         st = Student.objects.filter(first_name__iexact=fn, last_name__iexact=ln, school_class=cls).first()
-    if st and code and st.student_code != code:
-        return err('O‘z individual kodingizni kiriting yoki kod maydonini bo‘sh qoldiring.', 403)
+    if st and code and st.student_code.upper() != code:
+        return err('Individual o??~quvchi kodingizni kiriting.', 403)
     if not st:
         code = code or 'STS-' + ''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(6))
         u = User(username='student_' + secrets.token_hex(6), role='student', full_name=fn + ' ' + ln,
@@ -332,29 +373,37 @@ def student_tests(r):
 def start_test(r, test_id):
     u = actor(r, 'student')
     if not u:
-        return err('Ruxsat yo‘q.', 403)
-    st = Student.objects.get(user=u)
+        return err('Ruxsat yo`q.', 403)
     try:
-        t = Test.objects.select_related('teacher', 'subject').get(id=test_id, school_class=st.school_class)
-    except Exception:
-        return err('Ushbu sinf uchun test topilmadi.', 404)
-    if (t.status not in ['active', 'scheduled'] or (t.starts_at and t.starts_at > timezone.now())
-            or (t.ends_at and t.ends_at < timezone.now())):
-        return err('Test hozir faol emas.', 403)
-    attempts = list(Attempt.objects.filter(test=t, student=st).order_by('-id'))
-    a = next((x for x in attempts if x.status == 'in_progress' and x.expires_at > timezone.now()), None)
-    if not a:
-        if sum(1 for x in attempts if x.status != 'in_progress' or x.expires_at <= timezone.now()) >= t.max_attempts:
-            return err('Urinishlar soni tugagan.', 403)
-        a = Attempt.objects.create(test=t, student=st, attempt_number=len(attempts) + 1,
-                                   expires_at=timezone.now() + timedelta(minutes=t.duration_minutes))
+        st = Student.objects.select_related('school_class').get(user=u)
+    except Student.DoesNotExist:
+        return err('O`quvchi profili topilmadi.', 403)
+    with transaction.atomic():
+        try:
+            t = Test.objects.select_related('teacher', 'subject').select_for_update().get(id=test_id, school_class=st.school_class)
+        except Exception:
+            return err('Ushbu sinf uchun test topilmadi.', 404)
+        if (t.status not in ['active', 'scheduled'] or (t.starts_at and t.starts_at > timezone.now())
+                or (t.ends_at and t.ends_at < timezone.now())):
+            return err('Test hozir faol emas.', 403)
+        attempts = list(Attempt.objects.filter(test=t, student=st).order_by('-id'))
+        a = next((x for x in attempts if x.status == 'in_progress' and x.expires_at > timezone.now()), None)
+        if not a:
+            if sum(1 for x in attempts if x.status != 'in_progress' or x.expires_at <= timezone.now()) >= t.max_attempts:
+                return err('Urinishlar soni tugagan.', 403)
+            a = Attempt.objects.create(test=t, student=st, attempt_number=len(attempts) + 1,
+                                       expires_at=timezone.now() + timedelta(minutes=t.duration_minutes))
     questions = []
     saved = []
     for q in t.questions.prefetch_related('options').order_by('order_index', 'id'):
         if getattr(q, 'has_dual_variant', False):
             import random
-            vg = random.choice([1, 2])
-            StudentAnswer.objects.update_or_create(attempt=a, question=q, defaults={'assigned_variant_group': vg})
+            existing_ans = a.answers.filter(question=q).first()
+            if existing_ans and existing_ans.assigned_variant_group in (1, 2):
+                vg = existing_ans.assigned_variant_group
+            else:
+                vg = random.choice([1, 2])
+                StudentAnswer.objects.update_or_create(attempt=a, question=q, defaults={'assigned_variant_group': vg})
             opts_qs = q.options.filter(variant_group=vg).order_by('order_index', 'id')
         else:
             opts_qs = q.options.all().order_by('variant_group', 'order_index', 'id')
@@ -384,24 +433,37 @@ def start_test(r, test_id):
 @permission_classes([IsAuthenticated])
 def save_answer(r, attempt_id):
     u = actor(r, 'student')
+    if not u:
+        return err('Ruxsat yo`q.', 403)
     try:
-        a = Attempt.objects.get(id=attempt_id, student__user=u)
+        a = Attempt.objects.select_for_update().get(id=attempt_id, student__user=u)
     except Exception:
-        return err('Urinishga kirish huquqi yo‘q.', 403)
-    if a.status != 'in_progress':
-        return err('Test yakunlangan.', 409)
-    if a.expires_at + timedelta(seconds=10) < timezone.now():
-        grade_attempt(a)
-        return err('Ajratilgan vaqt tugadi.', 409)
-    try:
-        q = Question.objects.get(id=r.data.get('questionId'), test=a.test)
-    except Exception:
-        return err('Savol topilmadi.')
-    ids = r.data.get('selectedOptionIds', [])
-    ids = [int(x) for x in ids if str(x).isdigit()]
-    StudentAnswer.objects.update_or_create(attempt=a, question=q, defaults={
-        'selected_option_ids': ids, 'text_answer': str(r.data.get('textAnswer', ''))[:1000],
-        'is_flagged': bool(r.data.get('isFlagged'))})
+        return err('Urinishga kirish huquqi yo`q.', 403)
+    with transaction.atomic():
+        if a.status != 'in_progress':
+            return err('Test yakunlangan.', 409)
+        if a.expires_at + timedelta(seconds=10) < timezone.now():
+            grade_attempt(a)
+            return err('Ajratilgan vaqt tugadi.', 409)
+        try:
+            q = Question.objects.get(id=r.data.get('questionId'), test=a.test)
+        except Exception:
+            return err('Savol topilmadi.')
+        raw = r.data.get('selectedOptionIds', [])
+        if not isinstance(raw, list):
+            raw = []
+        ids = [int(x) for x in raw if str(x).isdigit()]
+        # validate options belong to this question and assigned variant group
+        ans_existing = a.answers.filter(question=q).first()
+        if getattr(q, 'has_dual_variant', False):
+            vg = (ans_existing.assigned_variant_group if ans_existing and ans_existing.assigned_variant_group in (1, 2) else 1)
+            valid_ids = set(q.options.filter(variant_group=vg).values_list('id', flat=True))
+        else:
+            valid_ids = set(q.options.values_list('id', flat=True))
+        ids = [x for x in dict.fromkeys(ids) if x in valid_ids]
+        StudentAnswer.objects.update_or_create(attempt=a, question=q, defaults={
+            'selected_option_ids': ids, 'text_answer': str(r.data.get('textAnswer', ''))[:1000],
+            'is_flagged': bool(r.data.get('isFlagged'))})
     return Response({'saved': True})
 
 
@@ -409,6 +471,8 @@ def save_answer(r, attempt_id):
 @permission_classes([IsAuthenticated])
 def submit_attempt(r, attempt_id):
     u = actor(r, 'student')
+    if not u:
+        return err('Ruxsat yo`q.', 403)
     try:
         a = Attempt.objects.get(id=attempt_id, student__user=u)
     except Exception:
@@ -426,13 +490,18 @@ def submit_attempt(r, attempt_id):
 @permission_classes([IsAuthenticated])
 def violation(r, attempt_id):
     u = actor(r, 'student')
+    if not u:
+        return err('Ruxsat yo`q.', 403)
     try:
         a = Attempt.objects.get(id=attempt_id, student__user=u)
     except Exception:
         return err('Urinish topilmadi.', 403)
+    etype = str(r.data.get('eventType', 'tab_hidden'))[:30]
     Violation.objects.create(attempt=a, test=a.test, student=a.student, teacher=a.test.teacher,
-                             event_type=str(r.data.get('eventType', 'tab_hidden')),
+                             event_type=etype,
                              details=str(r.data.get('details', ''))[:500])
+    if a.status == 'in_progress':
+        grade_attempt(a, terminated=True, reason=str(r.data.get('details', ''))[:500])
     return Response({'saved': True})
 
 
@@ -504,7 +573,10 @@ def _normalize_question_image(image_value: str, test_id: int) -> str:
             mime = 'image/webp'
             if ';' in header:
                 mime = header.split(':', 1)[1].split(';', 1)[0] or mime
-            ext = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif'}.get(mime, '.webp')
+            allowed_mimes = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif'}
+            if mime not in allowed_mimes:
+                return ''
+            ext = allowed_mimes[mime]
             path = f"test_{int(test_id)}/q_{secrets.token_hex(6)}{ext}"
             return upload_bytes(raw, path, content_type=mime, upsert=True)
         except Exception:
@@ -537,30 +609,50 @@ def save_test(r, pk=None):
                 return err('Test topilmadi.', 404)
         else:
             x = Test(teacher=t)
+        # Refuse question rewrite if students have already submitted answers (preserves history/statistics)
+        if pk and StudentAnswer.objects.filter(question__test=x).exists():
+            return err('Ushbu testga javoblar mavjud, savollarni o`zgartirib bo`lmaydi. Yangi test yarating.', 409)
+        # On PUT, keep existing status/dates when keys are omitted
         x.subject = subj
         x.school_class = cls
         x.title = str(d['title'])[:200]
         x.description = str(d.get('description', ''))[:1000]
         x.duration_minutes = max(1, min(300, int(d.get('durationMinutes') or 30)))
         x.max_attempts = max(1, min(20, int(d.get('maxAttempts') or 1)))
-        x.status = d.get('status') if d.get('status') in ['draft', 'scheduled', 'active'] else 'draft'
-        x.starts_at = d.get('startsAt') or None
-        x.ends_at = d.get('endsAt') or None
+        if 'status' in d:
+            x.status = d.get('status') if d.get('status') in ['draft', 'scheduled', 'active', 'blocked', 'archived'] else x.status
+        if 'startsAt' in d:
+            x.starts_at = d.get('startsAt') or None
+        if 'endsAt' in d:
+            x.ends_at = d.get('endsAt') or None
         x.save()
         x.questions.all().delete()
         for i, q in enumerate(questions):
+            if not isinstance(q, dict):
+                continue
+            qt = q.get('questionType', 'single_choice')
+            if qt not in [t[0] for t in Question.TYPES]:
+                qt = 'single_choice'
             img = _normalize_question_image(q.get('image', ''), x.id)
-            qq = Question.objects.create(test=x, order_index=i, question_type=q.get('questionType', 'single_choice'),
+            qq = Question.objects.create(test=x, order_index=i, question_type=qt,
                                          question_text=str(q.get('questionText', '')),
                                          image=img,
-                                         points=max(1, int(q.get('points', 1))),
-                                         correct_text_answer=str(q.get('correctTextAnswer', '')),
+                                         points=max(1, min(100, int(q.get('points') or 1))),
+                                         correct_text_answer=str(q.get('correctTextAnswer', ''))[:1000],
                                          has_dual_variant=bool(q.get('hasDualVariant') or q.get('has_dual_variant')))
-            for j, o in enumerate(q.get('options', [])):
-                vg = int(o.get('variantGroup') or o.get('variant_group') or 1)
+            opts = q.get('options')
+            if not isinstance(opts, list):
+                opts = []
+            for j, o in enumerate(opts):
+                if not isinstance(o, dict):
+                    continue
+                try:
+                    vg = int(o.get('variantGroup') or o.get('variant_group') or 1)
+                except (TypeError, ValueError):
+                    vg = 1
                 if vg not in (1, 2):
                     vg = 1
-                AnswerOption.objects.create(question=qq, option_text=str(o.get('optionText', '')),
+                AnswerOption.objects.create(question=qq, option_text=str(o.get('optionText', ''))[:2000],
                                             is_correct=bool(o.get('isCorrect')), order_index=j, variant_group=vg)
     return Response({'testId': x.id})
 
@@ -1074,9 +1166,14 @@ def teacher_upload_question_image(r):
         return err('Rasm fayl yuborilmadi.')
     if f.size > 5 * 1024 * 1024:
         return err('Rasm hajmi 5MB dan oshmasligi kerak.')
-    ct = (getattr(f, 'content_type', '') or '').lower()
-    if not ct.startswith('image/'):
-        return err('Faqat rasm fayl yuklash mumkin.')
+    head = f.read(16)
+    f.seek(0)
+    is_png = head.startswith(b'\x89PNG\r\n\x1a\n')
+    is_jpg = head.startswith(b'\xff\xd8\xff')
+    is_gif = head.startswith((b'GIF87a', b'GIF89a'))
+    is_webp = len(head) >= 12 and head[:4] == b'RIFF' and head[8:12] == b'WEBP'
+    if not (is_png or is_jpg or is_gif or is_webp):
+        return err('Faqat PNG/JPEG/WEBP/GIF rasm fayl yuklash mumkin.')
     test_id = r.data.get('testId') or r.data.get('test_id')
     try:
         test_id_int = int(test_id) if test_id else None
@@ -1125,7 +1222,10 @@ def teacher_test_item(r, pk):
             pass
         x.delete()
         return Response({'deleted': True})
-    x.status = r.data.get('status', x.status)
+    new_status = r.data.get('status', x.status)
+    if new_status not in [c[0] for c in Test.STATUS]:
+        return err('Test holati noto`g`ri.')
+    x.status = new_status
     x.save()
     return Response({'updated': True})
 
@@ -1371,7 +1471,9 @@ def review_violation(r, pk):
     u, t = teacher_required(r)
     if not u:
         return err('Ruxsat yo‘q.', 403)
-    Violation.objects.filter(id=pk, teacher=t).update(reviewed_by_teacher=True)
+    updated = Violation.objects.filter(id=pk, teacher=t).update(reviewed_by_teacher=True)
+    if not updated:
+        return err('Ogohlantirish topilmadi.', 404)
     return Response({'updated': True})
 
 
@@ -1762,7 +1864,10 @@ def admin_test_item(r, pk):
             pass
         t.delete()
         return Response({'deleted': True})
-    t.status = r.data.get('status', t.status)
+    new_status = r.data.get('status', t.status)
+    if new_status not in [c[0] for c in Test.STATUS]:
+        return err('Test holati noto`g`ri.')
+    t.status = new_status
     t.save()
     return Response({'saved': True})
 
