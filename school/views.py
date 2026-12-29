@@ -1194,6 +1194,44 @@ def teacher_upload_question_image(r):
         return err('Rasm yuklashda xatolik yuz berdi.')
 
 
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def teacher_preview_word(r):
+    u, t = teacher_required(r)
+    if not u or not t:
+        return err('Ruxsat yo`q.', 403)
+    uploaded = r.FILES.get('file')
+    if not uploaded:
+        return err('Word fayl tanlanmagan.')
+    name_lower = (uploaded.name or '').lower()
+    if not (name_lower.endswith('.docx') or name_lower.endswith('.doc')):
+        return err('Faqat .doc yoki .docx formatidagi Word fayllari qabul qilinadi.')
+    if uploaded.size > 15 * 1024 * 1024:
+        return err('Fayl hajmi 15 MB dan oshmasligi kerak.')
+    raw_bytes = uploaded.read()
+
+    def _upload_image(data: bytes, content_type: str, ext: str) -> str:
+        from .supabase_storage import is_configured, upload_bytes
+        if not is_configured():
+            raise ValueError('storage not configured')
+        path = f"test_pending/{secrets.token_hex(8)}{ext}"
+        return upload_bytes(data, path, content_type=content_type, upsert=True)
+
+    try:
+        from .word_test_parser import render_word_to_html
+        result = render_word_to_html(raw_bytes, filename=uploaded.name, image_uploader=_upload_image)
+    except ValueError as e:
+        return err(str(e))
+    except Exception:
+        return err('Word faylni ko`rsatishda xatolik yuz berdi. Fayl buzilmagan .doc/.docx ekanini tekshiring.')
+    return Response({
+        'html': result.get('html') or '',
+        'text': result.get('text') or '',
+        'imageCount': result.get('imageCount', 0),
+        'title': uploaded.name.rsplit('.', 1)[0][:200],
+    })
+
+
 @api_view(['GET', 'POST'])
 @permission_classes([IsAuthenticated])
 def teacher_tests_root(r):

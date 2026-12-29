@@ -569,3 +569,76 @@ def parse_docx_to_questions(
 
     title = os.path.splitext(os.path.basename(filename or 'test'))[0][:200]
     return {'title': title, 'questions': cleaned, 'warnings': warnings}
+
+
+def render_word_to_html(file_bytes: bytes, filename: str = 'test.docx', image_uploader=None):
+    """Render .doc/.docx to formatted HTML + plain text for side-by-side preview.
+
+    image_uploader: optional callable(blob: bytes, content_type: str, ext: str) -> public_url
+    Returns: {"html": str, "text": str, "imageCount": int}
+    """
+    import mammoth
+    import tempfile
+
+    name_lower = (filename or '').lower()
+    tmp_src_dir = None
+    try:
+        if name_lower.endswith('.doc') and not name_lower.endswith('.docx'):
+            tmp_src_dir = tempfile.mkdtemp(prefix='wordprev_')
+            src = os.path.join(tmp_src_dir, 'input.doc')
+            with open(src, 'wb') as f:
+                f.write(file_bytes)
+            docx_path, conv_tmp = convert_doc_to_docx(src)
+            with open(docx_path, 'rb') as f:
+                file_bytes = f.read()
+            if conv_tmp and os.path.isdir(conv_tmp):
+                shutil.rmtree(conv_tmp, ignore_errors=True)
+        elif not name_lower.endswith('.docx'):
+            raise ValueError('Faqat .doc yoki .docx fayl qo`llab-quvvatlanadi.')
+
+        state = {'count': 0, 'failed': 0}
+
+        def _convert_image(image):
+            # mammoth passes dict with 'content_type' and 'src' (data uri) or bytes via convert_image
+            try:
+                blob = image.open() if callable(getattr(image, 'open', None)) else None
+                content_type = (image.content_type or 'image/png') if hasattr(image, 'content_type') else 'image/png'
+                if blob is None:
+                    src_val = image.get('src', '') if isinstance(image, dict) else getattr(image, 'src', '')
+                    if src_val and ',' in src_val:
+                        import base64
+                        blob = BytesIO(base64.b64decode(src_val.split(',', 1)[1]))
+                    else:
+                        state['failed'] += 1
+                        return {'src': '', 'alt': 'rasm'}
+                data = blob.read()
+            except Exception:
+                state['failed'] += 1
+                return {'src': '', 'alt': 'rasm'}
+
+            ct_map = {
+                'image/png': '.png', 'image/jpeg': '.jpg', 'image/jpg': '.jpg',
+                'image/gif': '.gif', 'image/webp': '.webp', 'image/bmp': '.bmp',
+            }
+            ext = ct_map.get(content_type, '.png')
+            state['count'] += 1
+            if image_uploader is None:
+                return {'src': '', 'alt': 'rasm'}
+            try:
+                url = image_uploader(data, content_type, ext)
+                return {'src': url, 'alt': 'rasm'}
+            except Exception:
+                state['failed'] += 1
+                return {'src': '', 'alt': 'rasm'}
+
+        html_result = mammoth.convert_to_html(BytesIO(file_bytes), convert_image=_convert_image)
+        import re as _re
+        html = html_result.value or ''
+        # strip empty image tags when upload not configured
+        html = _re.sub(r'<img[^>]*src=""[^>]*/?>', '', html)
+        plain = _re.sub(r'<[^>]+>', ' ', html)
+        plain = _norm_space(_re.sub(r'[ \t]+', ' ', plain))
+        return {'html': html, 'text': plain, 'imageCount': state['count']}
+    finally:
+        if tmp_src_dir and os.path.isdir(tmp_src_dir):
+            shutil.rmtree(tmp_src_dir, ignore_errors=True)
