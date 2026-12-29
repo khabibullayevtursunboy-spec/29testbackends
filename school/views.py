@@ -358,9 +358,12 @@ def start_test(r, test_id):
             opts_qs = q.options.filter(variant_group=vg).order_by('order_index', 'id')
         else:
             opts_qs = q.options.all().order_by('variant_group', 'order_index', 'id')
+        correct_ids = list(opts_qs.filter(is_correct=True).values_list('id', flat=True))
         questions.append({'id': q.id, 'orderIndex': q.order_index, 'questionType': q.question_type,
                           'questionText': q.question_text, 'image': getattr(q, 'image', '') or '',
                           'points': q.points, 'hasDualVariant': bool(getattr(q, 'has_dual_variant', False)),
+                          'correctOptionIds': correct_ids,
+                          'correctTextAnswer': q.correct_text_answer or '',
                           'options': [{'id': o.id, 'optionText': o.option_text, 'orderIndex': o.order_index}
                                       for o in opts_qs]})
     for an in a.answers.all():
@@ -485,10 +488,38 @@ def teacher_test_detail(r, pk):
     return Response({'test': test_json(x), 'questions': qs})
 
 
+def _normalize_question_image(image_value: str, test_id: int) -> str:
+    image_value = str(image_value or '').strip()
+    if not image_value:
+        return ''
+    # allow data URLs from old clients only if storage not configured
+    if image_value.startswith('data:image/'):
+        try:
+            from .supabase_storage import is_configured, upload_bytes
+            if not is_configured():
+                return image_value
+            header, b64 = image_value.split(',', 1)
+            import base64
+            raw = base64.b64decode(b64)
+            mime = 'image/webp'
+            if ';' in header:
+                mime = header.split(':', 1)[1].split(';', 1)[0] or mime
+            ext = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif'}.get(mime, '.webp')
+            path = f"test_{int(test_id)}/q_{secrets.token_hex(6)}{ext}"
+            return upload_bytes(raw, path, content_type=mime, upsert=True)
+        except Exception:
+            return image_value
+    try:
+        from .supabase_storage import normalize_question_image_for_test
+        return normalize_question_image_for_test(image_value, test_id)
+    except Exception:
+        return image_value
+
+
 def save_test(r, pk=None):
     u, t = teacher_required(r)
     if not u:
-        return err('Ruxsat yo‘q.', 403)
+        return err('Ruxsat yo`q.', 403)
     d = r.data
     try:
         subj = Subject.objects.get(id=d.get('subjectId'))
@@ -518,9 +549,10 @@ def save_test(r, pk=None):
         x.save()
         x.questions.all().delete()
         for i, q in enumerate(questions):
+            img = _normalize_question_image(q.get('image', ''), x.id)
             qq = Question.objects.create(test=x, order_index=i, question_type=q.get('questionType', 'single_choice'),
                                          question_text=str(q.get('questionText', '')),
-                                         image=str(q.get('image', '') or ''),
+                                         image=img,
                                          points=max(1, int(q.get('points', 1))),
                                          correct_text_answer=str(q.get('correctTextAnswer', '')),
                                          has_dual_variant=bool(q.get('hasDualVariant') or q.get('has_dual_variant')))
@@ -533,281 +565,13 @@ def save_test(r, pk=None):
     return Response({'testId': x.id})
 
 
-def _dash_payload(t):
-    tests = Test.objects.filter(teacher=t)
-    results = TestResult.objects.filter(teacher=t)
-    avg = round(results.aggregate(v=Avg('percentage'))['v'] or 0, 1)
-    participants = results.values('student').distinct().count()
-    class_stats = []
-    for row in results.values('school_class__name').annotate(avg=Avg('percentage'), cnt=Count('id')):
-        a = round(row['avg'] or 0, 1)
-        class_stats.append({'class_name': row['school_class__name'], 'avg_percentage': a,
-                            'submissions': row['cnt']})
-    grades = [{'grade': g, 'count': results.filter(grade=g).count()} for g in ['5', '4', '3', '2']]
-    return {
-        'stats': {'totalTests': tests.count(), 'activeTests': tests.filter(status='active').count(),
-                  'archivedTests': tests.filter(status='archived').count(),
-                  'finishedTests': results.values('test').distinct().count(),
-                  'totalStudents': participants, 'totalParticipants': participants,
-                  'totalSubmissions': results.count(), 'averagePercentage': avg, 'avgPercentage': avg},
-        'recentTests': [test_json(x) for x in tests.select_related('subject', 'school_class', 'teacher').order_by(
-            '-created_at')[:5]],
-        'classStats': class_stats,
-        'gradeDistribution': grades,
-    }
-
-
-
-
-def _parse_json_content(content: str):
-    content = (content or '').strip()
-    if content.startswith('```'):
-        content = content.strip('`')
-        if content.lower().startswith('json'):
-            content = content[4:].strip()
-    try:
-        return json.loads(content)
-    except json.JSONDecodeError:
-        start = content.find('{')
-        end = content.rfind('}')
-        if start != -1 and end != -1 and end > start:
-            return json.loads(content[start:end + 1])
-        raise
-
-
-def _retry_after_seconds(detail: str, exc=None) -> float:
-    match = re.search(r'try again in ([0-9.]+)(ms|s)', detail or '')
-    if match:
-        value = float(match.group(1))
-        return (value / 1000.0 if match.group(2) == 'ms' else value) + 0.1
-    if exc is not None and exc.headers.get('Retry-After'):
-        try:
-            return float(exc.headers.get('Retry-After'))
-        except (TypeError, ValueError):
-            pass
-    return float(os.getenv('GROQ_RETRY_SLEEP_SECONDS', '60'))
-
-
-def _split_text_chunks(text: str, max_chars: int = 2000):
-    chunks = []
-    current = ''
-    for line in (text or '').splitlines():
-        while len(line) > max_chars:
-            head = line[:max_chars]
-            line = line[max_chars:]
-            if current:
-                chunks.append(current)
-                current = ''
-            chunks.append(head)
-        if current and len(current) + 1 + len(line) > max_chars:
-            chunks.append(current)
-            current = line
-        else:
-            current = current + ('\n' if current else '') + line
-    if current:
-        chunks.append(current)
-    return chunks or [text]
-
-
-def _fallback_json_from_text(source_text: str):
-    questions = []
-    current = None
-    for line in (source_text or '').splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        question_match = re.match(r'^\d{1,3}\.\s+\S', line)
-        if question_match:
-            if current:
-                questions.append(current)
-            current = {'questionText': line, 'options': [], 'correct_index': None, 'questionType': 'single_choice'}
-            continue
-        option_match = re.match(r'^([A-Ea-eA-Яа-я])\s*[).]\s*(.+)', line)
-        if current is not None and option_match:
-            current['options'].append(option_match.group(2).strip())
-            continue
-        if current is not None:
-            current['questionText'] += ' ' + line
-    if current:
-        questions.append(current)
-    for question in questions:
-        if len(question['options']) < 2:
-            question['questionType'] = 'text'
-            question['options'] = []
-    return {'title': '', 'questions': questions, 'warnings': ['AI JSON xatosi sababli fayl matni oddiy bo‘laklarga ajratildi. To‘g‘ri javoblarni qo‘lda belgilang.']}
-
-
-def _groq_json_for_source(system_prompt: str, source_text: str, model: str, url: str, api_key: str):
-    try:
-        max_tokens = max(256, int(os.getenv('GROQ_MAX_TOKENS', '1024')))
-    except (TypeError, ValueError):
-        max_tokens = 2048
-
-    payload = {
-        'model': model,
-        'temperature': 0,
-        'max_tokens': max_tokens,
-        'messages': [
-            {'role': 'system', 'content': system_prompt},
-            {'role': 'user', 'content': 'Quyidagi Word hujjati qisminidan test savollarini ajrat:\n\n' + source_text}
-        ]
-    }
-
-    last_detail = ''
-    for attempt in range(4):
-        try:
-            request = Request(
-                url,
-                data=json.dumps(payload, ensure_ascii=False).encode('utf-8'),
-                headers={
-                    'Authorization': f'Bearer {api_key}',
-                    'Content-Type': 'application/json',
-                    'Accept': 'application/json',
-                    'User-Agent': 'school-test-system/1.0',
-                },
-                method='POST'
-            )
-            with urlopen(request, timeout=90) as response:
-                ai_data = json.loads(response.read().decode('utf-8'))
-            raw = ai_data['choices'][0]['message']['content']
-            return _parse_json_content(raw)
-        except HTTPError as exc:
-            try:
-                last_detail = exc.read().decode('utf-8')[:500]
-            except Exception:
-                last_detail = ''
-            if 'json_validate_failed' in last_detail:
-                payload.pop('response_format', None)
-                continue
-            if 'rate_limit_exceeded' in last_detail or exc.code == 429:
-                sleep_seconds = max(1.0, min(120.0, _retry_after_seconds(last_detail, exc)))
-                time.sleep(sleep_seconds)
-                payload['max_tokens'] = max(512, payload['max_tokens'] // 2)
-                continue
-            raise ValueError('AI xizmatida xatolik yuz berdi. ' + last_detail)
-        except json.JSONDecodeError:
-            payload.pop('response_format', None)
-            continue
-        except (URLError, TimeoutError):
-            raise ValueError('AI xizmatiga ulanib bo‘lmadi. Keyinroq qayta urinib ko‘ring.')
-        except Exception:
-            raise ValueError('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring.')
-
-    fallback = _fallback_json_from_text(source_text)
-    if fallback['questions']:
-        return fallback
-    raise ValueError('AI hujjatni tahlil qila olmadi. Fayl tuzilishini tekshirib qayta urinib ko‘ring. ' + last_detail)
-
-
-def _drafts_from_source_questions(source_questions) -> list:
-    drafts = []
-    for item in source_questions[:80]:
-        if not isinstance(item, dict):
-            continue
-        question_text = str(item.get('questionText') or '').strip()
-        if not question_text:
-            continue
-        kind = item.get('questionType')
-        if kind not in ['single_choice', 'multiple_choice', 'true_false', 'text']:
-            kind = 'single_choice'
-        raw_options = item.get('options') or []
-        if isinstance(raw_options, str):
-            raw_options = [raw_options]
-        elif not isinstance(raw_options, list):
-            raw_options = []
-        options = []
-        correct_index = item.get('correct_index')
-        for index, option in enumerate(raw_options[:8]):
-            option_text = str(option or '').strip()
-            if option_text:
-                options.append({
-                    'optionText': option_text,
-                    'isCorrect': isinstance(correct_index, int) and not isinstance(correct_index, bool) and correct_index == index
-                })
-        if kind in ['single_choice', 'multiple_choice'] and len(options) < 2:
-            kind = 'text'
-            options = []
-        correct_text = str(item.get('correct_text_answer') or '').strip()
-        if kind == 'true_false' and isinstance(correct_index, int) and len(options) > correct_index:
-            correct_text = 'ha' if correct_index == 0 else 'yoq'
-        drafts.append({
-            'questionType': kind,
-            'questionText': question_text,
-            'points': 1,
-            'correctTextAnswer': correct_text,
-            'options': options
-        })
-    return drafts
-
-
-_WORD_JOBS = {}
-_WORD_JOBS_LOCK = threading.Lock()
-
-
-def _word_job_set(job_id: str, **values) -> None:
-    with _WORD_JOBS_LOCK:
-        job = _WORD_JOBS.get(job_id)
-        if job is not None:
-            job.update(values)
-
-
-def _run_word_import_job(job_id: str, system_prompt: str, source_text: str, model: str, url: str, api_key: str, fallback_title: str) -> None:
-    try:
-        source_questions = []
-        warnings = []
-        ai_title = ''
-        chunk_chars = int(os.getenv('GROQ_CHUNK_CHARS', '2000'))
-        chunks = _split_text_chunks(source_text, max_chars=chunk_chars)
-        _word_job_set(job_id, chunksTotal=len(chunks), chunksDone=0)
-
-        for chunk in chunks:
-            parsed = _groq_json_for_source(system_prompt, chunk, model, url, api_key)
-            if isinstance(parsed, dict):
-                if not ai_title:
-                    ai_title = str(parsed.get('title') or '').strip()
-                chunk_questions = parsed.get('questions') or []
-                if isinstance(chunk_questions, list):
-                    source_questions.extend(chunk_questions)
-                chunk_warnings = parsed.get('warnings') or []
-                if isinstance(chunk_warnings, list):
-                    warnings.extend(chunk_warnings)
-
-            drafts = _drafts_from_source_questions(source_questions)
-            _word_job_set(
-                job_id,
-                questions=drafts,
-                count=len(drafts),
-                warnings=[str(w)[:300] for w in warnings[:10]],
-                chunksDone=_WORD_JOBS.get(job_id, {}).get('chunksDone', 0) + 1,
-            )
-
-        drafts = _drafts_from_source_questions(source_questions)
-        if not source_questions or not drafts:
-            _word_job_set(job_id, status='error', error='Hujjatdan yaroqli savollar ajratilmadi.', questions=[], count=0)
-            return
-
-        if any(not any(option['isCorrect'] for option in question['options']) and question['questionType'] in ['single_choice', 'multiple_choice'] for question in drafts):
-            warnings.append('Ayrim savollarning to‘g‘ri javobi hujjatda aniq ko‘rsatilmagan. Ularni qo‘lda belgilang.')
-
-        _word_job_set(
-            job_id,
-            status='ready',
-            title=(ai_title or fallback_title or 'Word fayldan test')[:200],
-            questions=drafts,
-            warnings=[str(w)[:300] for w in warnings[:10]],
-            count=len(drafts),
-        )
-    except Exception as exc:
-        _word_job_set(job_id, status='error', error=str(exc))
-
-
 # ---------------------------------------------------------------- Word document -> AI question drafts
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def teacher_import_word(r):
     u, teacher = teacher_required(r)
     if not u or not teacher:
-        return err('Ruxsat yo‘q.', 403)
+        return err('Ruxsat yo`q.', 403)
 
     uploaded = r.FILES.get('file')
     if not uploaded:
@@ -818,104 +582,101 @@ def teacher_import_word(r):
     if uploaded.size > 15 * 1024 * 1024:
         return err('Fayl hajmi 15 MB dan oshmasligi kerak.')
 
+    raw_bytes = uploaded.read()
+    use_ai = str(r.data.get('use_ai') or r.query_params.get('use_ai') or '').lower() in ('1', 'true', 'yes')
+    fallback_title = uploaded.name.rsplit('.', 1)[0]
+
+    # --- 1) No-AI deterministic parser (default: 0 limit, tez, aniq) ---
+    try:
+        from .word_test_parser import parse_docx_to_questions
+        media_root = getattr(settings, 'MEDIA_ROOT', os.path.join(settings.BASE_DIR, 'media'))
+        media_url = (getattr(settings, 'MEDIA_URL', '/media/').rstrip('/') + '/question_images')
+        os.makedirs(os.path.join(media_root, 'question_images'), exist_ok=True)
+        parsed = parse_docx_to_questions(
+            raw_bytes,
+            filename=uploaded.name,
+            media_dir=os.path.join(media_root, 'question_images'),
+            media_url_prefix=media_url,
+        )
+        # make image urls absolute for frontend
+        for _q in (parsed.get('questions') or []):
+            img = _q.get('image')
+            if img and isinstance(img, str) and img.startswith('/'):
+                _q['image'] = r.build_absolute_uri(img)
+    except Exception as e:
+        return err(str(e) or 'Word faylni o`qib bo`lmadi.')
+
+    questions = []
+    for q in parsed.get('questions') or []:
+        opts = []
+        for o in (q.get('options') or []):
+            opts.append({
+                'optionText': str(o.get('text') or '').strip(),
+                'isCorrect': bool(o.get('is_correct')),
+                'label': o.get('label'),
+            })
+        questions.append({
+            'questionType': 'single_choice',
+            'questionText': str(q.get('question_text') or '').strip(),
+            'image': q.get('image') or '',
+            'points': 1,
+            'correctTextAnswer': '',
+            'options': opts,
+            'needsReview': bool(q.get('needs_review')),
+            'reviewReasons': q.get('review_reasons') or [],
+            'correctAnswer': q.get('correct_answer'),
+            'number': q.get('number'),
+        })
+
+    warnings = [str(w) for w in (parsed.get('warnings') or [])]
+    needs_review_count = sum(1 for q in questions if q.get('needsReview'))
+    if needs_review_count:
+        warnings.append(f"{needs_review_count} ta savol tekshiruvni talab qiladi (variant/to'g'ri javob/format).")
+
+    # default: parser result (AI yo'q)
+    if not use_ai:
+        return Response({
+            'title': (parsed.get('title') or fallback_title)[:200],
+            'questions': questions[:200],
+            'warnings': warnings[:30],
+            'count': len(questions),
+            'mode': 'parser',
+        })
+
+    # --- 2) Optional AI mode (faqat so'ralganda) ---
     api_key = (getattr(settings, 'GROQ_API_KEY', '') or os.getenv('GROQ_API_KEY', '')).strip()
     if not api_key:
-        return err('AI xizmati sozlanmagan. Administrator `GROQ_API_KEY`ni qo‘shishi kerak.', 503)
+        warnings.append("AI sozlanmagan (GROQ_API_KEY yo'q) - parser natijasi qaytarildi.")
+        return Response({'title': (parsed.get('title') or fallback_title)[:200], 'questions': questions[:200], 'warnings': warnings[:30], 'count': len(questions), 'mode': 'parser'})
 
-    raw_bytes = uploaded.read()
-    name_lower = (uploaded.name or '').lower()
-    try:
-        if name_lower.endswith('.doc') and not name_lower.endswith('.docx'):
-            # .doc (eski Word) -> .docx (Windows + MS Word orqali)
-            import subprocess, tempfile, os as _os, shutil as _sh
-            tmp_dir = tempfile.mkdtemp()
-            src_path = _os.path.join(tmp_dir, 'input.doc')
-            dst_path = _os.path.join(tmp_dir, 'input.docx')
-            with open(src_path, 'wb') as f:
-                f.write(raw_bytes)
-            ps = r'''
-$ErrorActionPreference = "Stop"
-$word = New-Object -ComObject Word.Application
-$word.Visible = $false
-$doc = $word.Documents.Open("SRC")
-$doc.SaveAs([ref]"DST", [ref]16)
-$doc.Close()
-$word.Quit()
-'''.replace('SRC', src_path.replace("'", "''")).replace('DST', dst_path.replace("'", "''"))
-            try:
-                subprocess.run(['powershell', '-NoProfile', '-Command', ps], check=True, capture_output=True, timeout=60)
-                with open(dst_path, 'rb') as f:
-                    raw_bytes = f.read()
-            except Exception:
-                _sh.rmtree(tmp_dir, ignore_errors=True)
-                return err('.doc faylni o`qib bo`lmadi. Iltimos faylni Word da ochib .docx formatida qayta saqlang yoki .docx yuklang.')
-            _sh.rmtree(tmp_dir, ignore_errors=True)
-        document = Document(BytesIO(raw_bytes))
-        chunks = [p.text.strip() for p in document.paragraphs if p.text.strip()]
-        for table in document.tables:
-            for row in table.rows:
-                cells = [cell.text.strip() for cell in row.cells]
-                line = ' | '.join(value for value in cells if value)
-                if line:
-                    chunks.append(line)
-        source_text = '\n'.join(chunks).strip()
-    except Exception:
-        return err('Word faylni o`qib bo`lmadi. Fayl buzilmagan .doc/.docx ekanini tekshiring.')
-
+    source_lines = []
+    for q in questions:
+        source_lines.append(q['questionText'])
+        for i, o in enumerate(q.get('options') or []):
+            source_lines.append(f"{chr(65+i)}) {o.get('optionText','')}")
+    source_text = "\n".join(source_lines).strip()[:70000]
     if len(source_text) < 30:
-        return err('Hujjat ichidan yetarli matn topilmadi.')
-    if len(source_text) > 70000:
-        source_text = source_text[:70000]
+        return Response({'title': (parsed.get('title') or fallback_title)[:200], 'questions': questions[:200], 'warnings': warnings[:30], 'count': len(questions), 'mode': 'parser'})
 
     system_prompt = """Sen maktab test hujjatlarini strukturaga ajratuvchi yordamchisan.
-Faqat hujjatda bor savollarni ajrat. Yangi savol yoki variant to‘qima.
-Javob kaliti hujjatda aniq ko‘rsatilgan bo‘lsa, shundagina correct_index ber.
-Aks holda correct_index null bo‘lsin va warnings ichida o‘qituvchi javoblarni belgilashi kerakligini yoz.
-Natijani faqat JSON ko‘rinishida qaytar:
+Faqat hujjatda bor savollarni ajrat. Yangi savol yoki variant to'qima.
+Javob kaliti hujjatda aniq ko'rsatilgan bo'lsa, shundagina correct_index ber.
+Aks holda correct_index null bo'lsin va warnings ichida o'qituvchi javoblarni belgilashi kerakligini yoz.
+Natijani faqat JSON ko'rinishida qaytar:
 {"title":"...","questions":[{"questionText":"...","options":["A...","B...","C...","D..."],"correct_index":0,"questionType":"single_choice"}],"warnings":[]}
-questionType faqat single_choice, multiple_choice, true_false yoki text bo‘lsin.
-Savol matnida raqam va matnni saqla. Savol matnini asl tilida saqla. Variantlarni asl tartibida saqla.
-Agar hujjatda bir nechta test to‘plami bo‘lsa, savollarni tartib bilan ajrat.
-Eng ko‘pi bilan 80 ta savol qaytar. Savol yoki variantlar noaniq bo‘lsa, warnings ga yoz; taxmin qilma."""
+questionType faqat single_choice, multiple_choice, true_false yoki text bo'lsin.
+Savol matnida raqam va matnni saqla. Variantlarni asl tartibida saqla. Eng ko'pi bilan 80 ta savol qaytar."""
 
     model = (getattr(settings, 'GROQ_MODEL', '') or os.getenv('GROQ_MODEL', '') or 'openai/gpt-oss-120b').strip()
     url = (getattr(settings, 'GROQ_API_URL', '') or os.getenv('GROQ_API_URL', '') or 'https://api.groq.com/openai/v1/chat/completions').strip()
-    fallback_title = uploaded.name.rsplit('.', 1)[0]
     job_id = secrets.token_hex(16)
-
     with _WORD_JOBS_LOCK:
-        _WORD_JOBS[job_id] = {
-            'id': job_id,
-            'userId': u.id,
-            'status': 'processing',
-            'title': fallback_title[:200],
-            'questions': [],
-            'warnings': [],
-            'count': 0,
-            'chunksDone': 0,
-            'chunksTotal': 0,
-            'error': None,
-        }
-
-    worker = threading.Thread(
-        target=_run_word_import_job,
-        args=(job_id, system_prompt, source_text, model, url, api_key, fallback_title),
-        daemon=True,
-    )
+        _WORD_JOBS[job_id] = {'id': job_id, 'userId': u.id, 'status': 'processing', 'title': fallback_title[:200], 'questions': [], 'warnings': [], 'count': 0, 'chunksDone': 0, 'chunksTotal': 0, 'error': None}
+    worker = threading.Thread(target=_run_word_import_job, args=(job_id, system_prompt, source_text, model, url, api_key, fallback_title), daemon=True)
     worker.start()
-
-    return Response({
-        'jobId': job_id,
-        'status': 'processing',
-        'statusUrl': f'/api/teacher/import-word/{job_id}',
-        'questions': [],
-        'warnings': [],
-        'count': 0,
-    }, status=202)
+    return Response({'jobId': job_id, 'status': 'processing', 'statusUrl': f'/api/teacher/import-word/{job_id}', 'questions': [], 'warnings': [], 'count': 0, 'mode': 'ai'}, status=202)
 
 
-@api_view(['GET'])
-@permission_classes([IsAuthenticated])
 def teacher_import_word_status(r, job_id):
     u, teacher = teacher_required(r)
     if not u or not teacher:
@@ -997,6 +758,40 @@ def teacher_tests_list(r):
 
 @api_view(['GET', 'POST'])
 @permission_classes([IsAuthenticated])
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def teacher_upload_question_image(r):
+    u, t = teacher_required(r)
+    if not u or not t:
+        return err('Ruxsat yo`q.', 403)
+    f = r.FILES.get('image') or r.FILES.get('file')
+    if not f:
+        return err('Rasm fayl yuborilmadi.')
+    if f.size > 5 * 1024 * 1024:
+        return err('Rasm hajmi 5MB dan oshmasligi kerak.')
+    ct = (getattr(f, 'content_type', '') or '').lower()
+    if not ct.startswith('image/'):
+        return err('Faqat rasm fayl yuklash mumkin.')
+    test_id = r.data.get('testId') or r.data.get('test_id')
+    try:
+        test_id_int = int(test_id) if test_id else None
+    except Exception:
+        test_id_int = None
+    if test_id_int:
+        if not Test.objects.filter(id=test_id_int, teacher=t).exists():
+            return err('Test topilmadi.', 404)
+    try:
+        from .supabase_storage import upload_question_image, is_configured
+        if not is_configured():
+            return err('Rasm storage sozlanmagan (SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY).', 503)
+        url = upload_question_image(f, test_id=test_id_int, filename=getattr(f, 'name', 'image.webp'))
+        return Response({'url': url, 'image': url})
+    except ValueError as e:
+        return err(str(e))
+    except Exception:
+        return err('Rasm yuklashda xatolik yuz berdi.')
+
+
 def teacher_tests_root(r):
     return teacher_tests(r) if r.method == 'GET' else save_test(r)
 
@@ -1016,6 +811,11 @@ def teacher_test_item(r, pk):
     if r.method == 'PUT':
         return save_test(r, pk)
     if r.method == 'DELETE':
+        try:
+            from .supabase_storage import delete_test_images
+            delete_test_images(x.id)
+        except Exception:
+            pass
         x.delete()
         return Response({'deleted': True})
     x.status = r.data.get('status', x.status)
@@ -1648,6 +1448,11 @@ def admin_test_item(r, pk):
     except Exception:
         return err('Test topilmadi.', 404)
     if r.method == 'DELETE':
+        try:
+            from .supabase_storage import delete_test_images
+            delete_test_images(t.id)
+        except Exception:
+            pass
         t.delete()
         return Response({'deleted': True})
     t.status = r.data.get('status', t.status)

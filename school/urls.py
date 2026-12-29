@@ -26,6 +26,7 @@ urlpatterns = [
     path('teacher/tests', views.teacher_tests_root),
     path('teacher/tests/<int:pk>', views.teacher_test_item),
     path('teacher/tests/<int:pk>/status', views.teacher_test_item),
+    path('teacher/upload-image', views.teacher_upload_question_image),
     path('teacher/results', views.teacher_results),
     path('teacher/results/<int:pk>', views.teacher_result_update),
     path('teacher/statistics', views.teacher_stats),
