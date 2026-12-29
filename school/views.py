@@ -756,8 +756,6 @@ def teacher_tests_list(r):
     return teacher_tests(r)
 
 
-@api_view(['GET', 'POST'])
-@permission_classes([IsAuthenticated])
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def teacher_upload_question_image(r):
