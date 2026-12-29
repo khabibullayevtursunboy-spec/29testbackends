@@ -677,6 +677,8 @@ Savol matnida raqam va matnni saqla. Variantlarni asl tartibida saqla. Eng ko'pi
     return Response({'jobId': job_id, 'status': 'processing', 'statusUrl': f'/api/teacher/import-word/{job_id}', 'questions': [], 'warnings': [], 'count': 0, 'mode': 'ai'}, status=202)
 
 
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
 def teacher_import_word_status(r, job_id):
     u, teacher = teacher_required(r)
     if not u or not teacher:
@@ -790,6 +792,8 @@ def teacher_upload_question_image(r):
         return err('Rasm yuklashda xatolik yuz berdi.')
 
 
+@api_view(['GET', 'POST'])
+@permission_classes([IsAuthenticated])
 def teacher_tests_root(r):
     return teacher_tests(r) if r.method == 'GET' else save_test(r)
 
