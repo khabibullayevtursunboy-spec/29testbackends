@@ -1736,7 +1736,14 @@ def _zee_user_info(u):
             subject_names = tc.subject_names or []
     except Exception:
         pass
-    return {'id': u.id, 'name': u.full_name, 'role': role, 'className': class_name, 'subjectNames': subject_names}
+    prof = ZeeProfile.objects.filter(user=u).first()
+    nick = (prof.nick if prof and prof.nick else '').strip()
+    return {'id': u.id, 'name': u.full_name, 'nick': nick, 'displayName': nick or u.full_name,
+            'avatar_url': (prof.avatar_url if prof else '') or '',
+            'role': role, 'className': class_name, 'subjectNames': subject_names,
+            'followersCount': ZeeFollow.objects.filter(target=u).count(),
+            'followingCount': ZeeFollow.objects.filter(follower=u).count(),
+            'postsCount': ZeePost.objects.filter(author=u).count()}
 
 
 def _zee_post_json(p, uid=None):
@@ -1748,6 +1755,8 @@ def _zee_post_json(p, uid=None):
         'author': _zee_user_info(p.author),
         'likeCount': p.likes.count(),
         'liked': bool(uid and p.likes.filter(user_id=uid).exists()),
+        'commentCount': p.comments.count(),
+        'viewCount': p.views.count(),
     }
 
 
@@ -1844,6 +1853,146 @@ def zee_upload_image(r):
     path = f"zeemiko/posts/{secrets.token_hex(8)}{ext}"
     url = upload_bytes(f.read(), path, content_type={'image/png': 'image/png', 'image/jpeg': 'image/jpeg', 'image/gif': 'image/gif', 'image/webp': 'image/webp'}[{'png': 'image/png', 'jpg': 'image/jpeg', 'gif': 'image/gif', 'webp': 'image/webp'}[ext.lstrip('.')]], upsert=True)
     return Response({'image_url': url})
+
+
+@api_view(['GET', 'POST', 'DELETE'])
+@permission_classes([IsAuthenticated])
+def zee_post_comments(r, pk):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    try:
+        p = ZeePost.objects.get(id=pk)
+    except ZeePost.DoesNotExist:
+        return err('Post topilmadi.', 404)
+    if r.method == 'GET':
+        ZeePostView.objects.get_or_create(post=p, user=u)
+        items = list(p.comments.select_related('author').order_by('id')[:200])
+        return Response({
+            'comments': [{
+                'id': c.id, 'text': c.text, 'created_at': c.created_at,
+                'author': _zee_user_info(c.author),
+                'canDelete': (c.author_id == u.id or u.role == 'admin'),
+            } for c in items],
+            'viewCount': p.views.count(),
+        })
+    if r.method == 'DELETE':
+        cid = r.query_params.get('id') or r.data.get('id')
+        c = p.comments.filter(id=cid).first()
+        if not c:
+            return err('Izoh topilmadi.', 404)
+        if c.author_id != u.id and u.role != 'admin':
+            return err('Ruxsat yo`q.', 403)
+        c.delete()
+        return Response({'deleted': True})
+    text = str(r.data.get('text') or '').strip()[:1000]
+    if not text:
+        return err('Izoh bo`sh.')
+    if not _rate_limit(_client_key(r, 'zee_comment'), 40):
+        return err('Juda ko`p izoh. Biroz kuting.', 429)
+    c = ZeeComment.objects.create(post=p, author=u, text=text)
+    ZeePostView.objects.get_or_create(post=p, user=u)
+    return Response({
+        'comment': {'id': c.id, 'text': c.text, 'created_at': c.created_at,
+                    'author': _zee_user_info(c.author), 'canDelete': True},
+        'commentCount': p.comments.count(),
+        'viewCount': p.views.count(),
+    }, status=201)
+
+
+@api_view(['GET', 'PUT'])
+@permission_classes([IsAuthenticated])
+def zee_profile(r, user_id):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    try:
+        target = User.objects.get(id=user_id, is_active=True)
+    except User.DoesNotExist:
+        return err('Profil topilmadi.', 404)
+    if r.method == 'PUT':
+        if target.id != u.id:
+            return err('Ruxsat yo`q.', 403)
+        nick = str(r.data.get('nick') or '').strip()[:40]
+        bio = str(r.data.get('bio') or '').strip()[:200]
+        avatar_url = str(r.data.get('avatar_url') or '').strip()[:1000]
+        prof, _ = ZeeProfile.objects.get_or_create(user=u)
+        if nick:
+            taken = ZeeProfile.objects.filter(nick__iexact=nick).exclude(user=u).exists()
+            if taken:
+                return err('Bu nik band.')
+        prof.nick = nick
+        prof.bio = bio
+        prof.avatar_url = avatar_url
+        prof.save()
+        return Response({'profile': _zee_user_info(u)})
+    posts = [_zee_post_json(p, u.id) for p in ZeePost.objects.filter(author=target).select_related('author').prefetch_related('likes').order_by('-id')[:80]]
+    followers = [{'id': x.id, **_zee_user_info(x)} for x in User.objects.filter(zee_followers__target=target).select_related('zee_profile')[:100]]
+    following = [{'id': x.id, **_zee_user_info(x)} for x in User.objects.filter(zee_following__follower=target).select_related('zee_profile')[:100]]
+    return Response({
+        'profile': _zee_user_info(target),
+        'isFollowing': ZeeFollow.objects.filter(follower=u, target=target).exists(),
+        'isMe': target.id == u.id,
+        'posts': posts,
+        'followers': followers,
+        'following': following,
+    })
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def zee_follow(r, user_id):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    try:
+        target = User.objects.get(id=user_id, is_active=True)
+    except User.DoesNotExist:
+        return err('Foydalanuvchi topilmadi.', 404)
+    if target.id == u.id:
+        return err('O`zingizga obuna bo`lib bo`lmaydi.')
+    f = ZeeFollow.objects.filter(follower=u, target=target).first()
+    if f:
+        f.delete()
+        following = False
+    else:
+        ZeeFollow.objects.create(follower=u, target=target)
+        following = True
+    return Response({
+        'following': following,
+        'followersCount': ZeeFollow.objects.filter(target=target).count(),
+        'followingCount': ZeeFollow.objects.filter(follower=target).count(),
+    })
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def zee_upload_avatar(r):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    f = r.FILES.get('image') or r.FILES.get('file')
+    if not f:
+        return err('Rasm tanlanmagan.')
+    if f.size > 3 * 1024 * 1024:
+        return err('Avatar 3MB dan oshmasligi kerak.')
+    head = f.read(16)
+    f.seek(0)
+    if not head.startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff', b'RIFF')):
+        return err('Faqat PNG/JPEG/WEBP rasm.')
+    try:
+        from .supabase_storage import is_configured, upload_bytes
+        if not is_configured():
+            return err('Rasm storage sozlanmagan.', 503)
+    except Exception:
+        return err('Rasm storage sozlanmagan.', 503)
+    ext = '.png' if head.startswith(b'\x89PNG') else ('.jpg' if head.startswith(b'\xff\xd8') else '.webp')
+    url = upload_bytes(f.read(), f"zeemiko/avatars/{secrets.token_hex(8)}{ext}",
+                       content_type={'png': 'image/png', 'jpg': 'image/jpeg', 'webp': 'image/webp'}[ext.lstrip('.')], upsert=True)
+    prof, _ = ZeeProfile.objects.get_or_create(user=u)
+    prof.avatar_url = url
+    prof.save(update_fields=['avatar_url'])
+    return Response({'avatar_url': url})
 
 
 @api_view(['GET'])

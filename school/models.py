@@ -97,3 +97,31 @@ class ZeeMessage(models.Model):
     text = models.TextField()
     read_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class ZeeProfile(models.Model):
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='zee_profile')
+    nick = models.CharField(max_length=40, blank=True, default='')
+    bio = models.CharField(max_length=200, blank=True, default='')
+    avatar_url = models.TextField(blank=True, default='')
+
+
+class ZeeFollow(models.Model):
+    follower = models.ForeignKey(User, on_delete=models.CASCADE, related_name='zee_following')
+    target = models.ForeignKey(User, on_delete=models.CASCADE, related_name='zee_followers')
+    created_at = models.DateTimeField(auto_now_add=True)
+    class Meta:
+        unique_together = [('follower', 'target')]
+
+
+class ZeeComment(models.Model):
+    post = models.ForeignKey(ZeePost, on_delete=models.CASCADE, related_name='comments')
+    author = models.ForeignKey(User, on_delete=models.CASCADE)
+    text = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class ZeePostView(models.Model):
+    post = models.ForeignKey(ZeePost, on_delete=models.CASCADE, related_name='views')
+    user = models.ForeignKey(User, null=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
