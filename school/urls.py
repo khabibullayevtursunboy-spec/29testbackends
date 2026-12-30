@@ -6,6 +6,11 @@ urlpatterns = [
     path('health/', views.health),
     path('public/bootstrap', views.public_bootstrap),
 
+    path('essays', views.essays_list),
+    path('essays/<int:pk>', views.essay_item),
+    path('essays/<int:pk>/comments', views.essay_comments),
+    path('essays/upload-image', views.essay_upload_image),
+
     path('zee/posts', views.zee_posts),
     path('zee/posts/<int:pk>', views.zee_post_item),
     path('zee/upload-image', views.zee_upload_image),

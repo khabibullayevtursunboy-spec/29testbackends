@@ -125,3 +125,27 @@ class ZeePostView(models.Model):
     post = models.ForeignKey(ZeePost, on_delete=models.CASCADE, related_name='views')
     user = models.ForeignKey(User, null=True, on_delete=models.SET_NULL)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class Essay(models.Model):
+    author = models.ForeignKey(User, null=True, on_delete=models.SET_NULL)
+    title = models.CharField(max_length=200, blank=True)
+    subject = models.CharField(max_length=120, blank=True)
+    body = models.TextField(blank=True)
+    image_url = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class EssayLike(models.Model):
+    essay = models.ForeignKey(Essay, on_delete=models.CASCADE, related_name='likes')
+    user = models.ForeignKey(User, on_delete=models.CASCADE)
+    created_at = models.DateTimeField(auto_now_add=True)
+    class Meta:
+        unique_together = [('essay', 'user')]
+
+
+class EssayComment(models.Model):
+    essay = models.ForeignKey(Essay, on_delete=models.CASCADE, related_name='comments')
+    author = models.ForeignKey(User, on_delete=models.CASCADE)
+    text = models.TextField()
+    created_at = models.DateTimeField(auto_now_add=True)

@@ -1720,6 +1720,131 @@ def teacher_profile(r):
     })
 
 
+# ---------------------------------------------------------------- Essay exchange
+def _essay_json(e, uid=None):
+    return {
+        'id': e.id,
+        'title': e.title,
+        'subject': e.subject,
+        'body': e.body,
+        'image_url': e.image_url,
+        'created_at': e.created_at,
+        'author': _zee_user_info(e.author),
+        'likeCount': e.likes.count(),
+        'liked': bool(uid and e.likes.filter(user_id=uid).exists()),
+        'commentCount': e.comments.count(),
+    }
+
+
+@api_view(['GET', 'POST'])
+@permission_classes([IsAuthenticated])
+def essays_list(r):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    if r.method == 'GET':
+        qs = Essay.objects.select_related('author').prefetch_related('likes').order_by('-id')[:100]
+        return Response({'essays': [_essay_json(e, u.id) for e in qs]})
+    title = str(r.data.get('title') or '').strip()[:200]
+    subject = str(r.data.get('subject') or '').strip()[:120]
+    body = str(r.data.get('body') or '').strip()[:12000]
+    image_url = str(r.data.get('image_url') or '').strip()[:1000]
+    if not (body or image_url):
+        return err('Esse matni yoki daftardan olingan rasm kiriting.')
+    if not _rate_limit(_client_key(r, 'essay_post'), 20):
+        return err('Juda ko`p esse. Biroz kuting.', 429)
+    e = Essay.objects.create(author=u, title=title, subject=subject, body=body, image_url=image_url)
+    return Response({'essay': _essay_json(e, u.id)}, status=201)
+
+
+@api_view(['POST', 'DELETE'])
+@permission_classes([IsAuthenticated])
+def essay_item(r, pk):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    try:
+        e = Essay.objects.get(id=pk)
+    except Essay.DoesNotExist:
+        return err('Esse topilmadi.', 404)
+    if r.method == 'DELETE':
+        if e.author_id != u.id and u.role != 'admin':
+            return err('Ruxsat yo`q.', 403)
+        e.delete()
+        return Response({'deleted': True})
+    lk = EssayLike.objects.filter(essay=e, user=u).first()
+    if lk:
+        lk.delete(); liked = False
+    else:
+        EssayLike.objects.create(essay=e, user=u); liked = True
+    return Response({'liked': liked, 'likeCount': e.likes.count()})
+
+
+@api_view(['GET', 'POST', 'DELETE'])
+@permission_classes([IsAuthenticated])
+def essay_comments(r, pk):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    try:
+        e = Essay.objects.get(id=pk)
+    except Essay.DoesNotExist:
+        return err('Esse topilmadi.', 404)
+    if r.method == 'GET':
+        items = e.comments.select_related('author').order_by('id')[:200]
+        return Response({'comments': [{
+            'id': c.id, 'text': c.text, 'created_at': c.created_at,
+            'author': _zee_user_info(c.author),
+            'canDelete': (c.author_id == u.id or u.role == 'admin'),
+        } for c in items]})
+    if r.method == 'DELETE':
+        cid = r.query_params.get('id') or r.data.get('id')
+        c = e.comments.filter(id=cid).first()
+        if not c:
+            return err('Izoh topilmadi.', 404)
+        if c.author_id != u.id and u.role != 'admin':
+            return err('Ruxsat yo`q.', 403)
+        c.delete()
+        return Response({'deleted': True})
+    text = str(r.data.get('text') or '').strip()[:1000]
+    if not text:
+        return err('Izoh bo`sh.')
+    if not _rate_limit(_client_key(r, 'essay_comment'), 40):
+        return err('Juda ko`p izoh. Biroz kuting.', 429)
+    c = EssayComment.objects.create(essay=e, author=u, text=text)
+    return Response({'comment': {
+        'id': c.id, 'text': c.text, 'created_at': c.created_at,
+        'author': _zee_user_info(c.author), 'canDelete': True,
+    }, 'commentCount': e.comments.count()}, status=201)
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def essay_upload_image(r):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    f = r.FILES.get('image') or r.FILES.get('file')
+    if not f:
+        return err('Rasm tanlanmagan.')
+    if f.size > 6 * 1024 * 1024:
+        return err('Rasm 6MB dan oshmasligi kerak.')
+    head = f.read(16)
+    f.seek(0)
+    if not (head.startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff', b'RIFF')) or (len(head) >= 6 and head[:6] in (b'GIF87a', b'GIF89a'))):
+        return err('Faqat PNG/JPEG/WEBP/GIF rasm.')
+    try:
+        from .supabase_storage import is_configured, upload_bytes
+        if not is_configured():
+            return err('Rasm storage sozlanmagan.', 503)
+    except Exception:
+        return err('Rasm storage sozlanmagan.', 503)
+    ext = '.png' if head.startswith(b'\x89PNG') else ('.jpg' if head.startswith(b'\xff\xd8') else ('.gif' if head[:6] in (b'GIF87a', b'GIF89a') else '.webp'))
+    ct = {'png': 'image/png', 'jpg': 'image/jpeg', 'gif': 'image/gif', 'webp': 'image/webp'}[ext.lstrip('.')]
+    url = upload_bytes(f.read(), f"essays/{secrets.token_hex(8)}{ext}", content_type=ct, upsert=True)
+    return Response({'image_url': url})
+
+
 # ---------------------------------------------------------------- ZEEMIKO social
 def _zee_user_info(u):
     if not u:
