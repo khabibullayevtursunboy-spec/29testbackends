@@ -275,14 +275,176 @@ def _line_has_question(line: _Line) -> Optional[Tuple[int, str]]:
     return num, rest
 
 
-def _line_option(line: _Line) -> Optional[Tuple[str, str]]:
-    m = re.match(r'^\s*([A-Fa-f?-??-?])\s*[\)\.]\s*(.*)$', line.text)
-    if not m:
-        return None
-    label = m.group(1).upper()
-    cmap = {'\u0410':'A', '\u0412':'B', '\u0421':'C', '\u0414':'D', '\u0415':'E', '\u0430':'A', '\u0432':'B', '\u0441':'C', '\u0434':'D', '\u0435':'E'}
-    label = cmap.get(label, label)
-    return label, (m.group(2) or '').strip()
+# ---------------------------------------------------------------- option / question parsing
+# Letter labels: A) A. (A) А) etc. Latin A-F and Cyrillic А-Е
+_LETTER_CLASS = r'A-Fa-f\u0410\u0412\u0421\u0414\u0415\u041a\u0420\u0425\u0430\u0432\u0441\u0434\u0435\u043a\u0440\u0445'
+_OPT_LETTER_INLINE = re.compile(
+    r'(?<![A-Za-z0-9\u0410-\u042f\u0430-\u044f])\(?([' + _LETTER_CLASS + r'])\s*[\)\.]\s*'
+)
+_OPT_LINE_LETTER = re.compile(
+    r'^\s*\(?([' + _LETTER_CLASS + r'])\s*[\)\.]\s*(.*)$'
+)
+_OPT_LINE_NUM = re.compile(r'^\s*\(?(\d{1,2})\s*[\)\.]\s*(.*)$')
+_QUESTION_LINE = re.compile(r'^\s*(\d{1,3})\s*\.\s*(.*)$')
+_QUESTION_PAREN = re.compile(r'^\s*(\d{1,3})\s*\)\s*(.*)$')
+_ANSWER_KEY_LINE = re.compile(
+    r'(?:javob(?:lar)?|answer(?:s)?|kalit|to\'g\'ri\s+javob)\s*[:\-]?\s*(.*)$',
+    re.IGNORECASE,
+)
+_PAIR_RE = re.compile(r'(\d{1,3})\s*[\.\-)\s]\s*\(?([' + _LETTER_CLASS + r'])\)?(?=$|[\s,;|])', re.IGNORECASE)
+_LETTER_MAP = {'\u0410':'A','\u0412':'B','\u0421':'C','\u0414':'D','\u0415':'E','\u041a':'K','\u0420':'P','\u0425':'X',
+               '\u0430':'A','\u0432':'B','\u0441':'C','\u0434':'D','\u0435':'E','\u043a':'K','\u0440':'P','\u0445':'X'}
+
+
+def _norm_label(ch: str) -> str:
+    return _LETTER_MAP.get(ch, ch.upper())
+
+
+def _char_styles(para: Paragraph) -> Tuple[str, List[bool], List[bool], List[bool]]:
+    """Return (text, bold_flags, underline_flags, highlight_flags) aligned per character."""
+    chars: List[str] = []
+    bold: List[bool] = []
+    underline: List[bool] = []
+    highlight: List[bool] = []
+    for run in para.runs:
+        t = run.text or ''
+        if not t:
+            continue
+        is_bold = run.bold is True or (run.font is not None and run.font.bold is True)
+        is_ul = run.underline is True or (run.font is not None and run.font.underline is True)
+        rPr = getattr(run._element, 'rPr', None)
+        is_hl = False
+        color = None
+        if rPr is not None:
+            shd = rPr.find('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}shd')
+            hl = rPr.find('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}highlight')
+            if shd is not None or hl is not None:
+                is_hl = True
+            color_el = rPr.find('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}color')
+            if color_el is not None and color_el.get('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val'):
+                val = str(color_el.get('{http://schemas.openxmlformats.org/wordprocessingml/2006/main}val'))
+                if val.lower() not in ('000000', 'auto', ''):
+                    color = val
+        # non-black font color also a correct-answer signal
+        if color is not None:
+            is_hl = True
+        chars.extend(t)
+        bold.extend([is_bold] * len(t))
+        underline.extend([is_ul] * len(t))
+        highlight.extend([is_hl] * len(t))
+    if not chars and para.text:
+        t = para.text
+        return t, [False] * len(t), [False] * len(t), [False] * len(t)
+    return ''.join(chars), bold, underline, highlight
+
+
+def _span_emphasis(text: str, bold: List[bool], underline: List[bool], highlight: List[bool],
+                   start: int, end: int) -> bool:
+    """True if a span looks marked as correct (bold / underline / highlight / * / ✓)."""
+    lo = max(0, start)
+    hi = min(len(text), end)
+    seg = text[lo:hi]
+    if not seg.strip():
+        return False
+    total = 0
+    marked = 0
+    for i in range(lo, hi):
+        if text[i].isspace():
+            continue
+        total += 1
+        if (i < len(bold) and bold[i]) or (i < len(underline) and underline[i]) or (i < len(highlight) and highlight[i]):
+            marked += 1
+    if total > 0 and marked / total >= 0.55:
+        return True
+    # explicit marker characters
+    if seg.strip().startswith(('*', '✓', '✅', '+', '»')) or seg.strip().endswith(('*', '✓', '✅')):
+        return True
+    return False
+
+
+def _clean_option_text(text: str) -> str:
+    t = _norm_space(text)
+    t = re.sub(r'^[\*✓✅\+»\-\s]+', '', t)
+    t = re.sub(r'[\*\s]+$', '', t)
+    return t.strip()
+
+
+def _split_inline_options(text: str) -> List[Tuple[str, str, int, int]]:
+    """Find letter option markers inside a text; return (label, text, span_start, span_end)."""
+    matches = list(_OPT_LETTER_INLINE.finditer(text))
+    if len(matches) < 2:
+        return []
+    # require labels to be mostly sequential/alphabetical to avoid false positives
+    labels = [_norm_label(m.group(1)) for m in matches]
+    out = []
+    for i, m in enumerate(matches):
+        start = m.end()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        body = text[start:end]
+        if body.strip():
+            out.append((labels[i], body, m.start(1), end))
+    # Only accept if at least 2 distinct labels and they look like A,B,C...
+    if len({l for l, *_ in out}) < 2:
+        return []
+    return out
+
+
+class _RichLine:
+    __slots__ = ('text', 'bold', 'underline', 'highlight', 'images', 'para')
+    def __init__(self, text, bold, underline, highlight, images=None, para=None):
+        self.text = text
+        self.bold = bold
+        self.underline = underline
+        self.highlight = highlight
+        self.images = images or []
+        self.para = para
+
+    def emphasis(self, start: int, end: int) -> bool:
+        return _span_emphasis(self.text, self.bold, self.underline, self.highlight, start, end)
+
+
+def _collect_rich_lines(doc: Document, media_dir: Optional[str], media_url_prefix: str) -> List[_RichLine]:
+    from docx.oxml.text.paragraph import CT_P
+    from docx.oxml.table import CT_Tbl
+    lines: List[_RichLine] = []
+
+    def add_para(para: Paragraph):
+        raw, b, u, h = _char_styles(para)
+        raw = raw.replace('\r', '')
+        imgs = _extract_images_from_para(para, doc, media_dir, media_url_prefix)
+        parts = raw.split('\n')
+        offset = 0
+        for idx, part in enumerate(parts):
+            end = offset + len(part)
+            if part.strip():
+                lines.append(_RichLine(part.strip(), b[offset:end], u[offset:end], h[offset:end],
+                                       imgs if idx == 0 else [], para))
+            elif idx == 0 and imgs:
+                lines.append(_RichLine('', [], [], [], imgs, para))
+            offset = end + 1  # +1 for the newline char
+
+    def walk_container(container):
+        for child in container.iterchildren():
+            if isinstance(child, CT_P):
+                add_para(Paragraph(child, doc))
+            elif isinstance(child, CT_Tbl):
+                table = Table(child, doc)
+                for row in table.rows:
+                    seen = set()
+                    for cell in row.cells:
+                        if id(cell._tc) in seen:
+                            continue
+                        seen.add(id(cell._tc))
+                        walk_container(cell._tc)
+
+    walk_container(doc.element.body)
+    return lines
+
+
+def _apply_answer_key(key_text: str, key_map: Dict[int, str]) -> None:
+    """Parse patterns like '1-A, 2-C, 3-D' or '1. A  2. B'."""
+    for m in _PAIR_RE.finditer(key_text or ''):
+        key_map[int(m.group(1))] = _norm_label(m.group(2))
 
 
 def parse_docx_to_questions(
@@ -291,73 +453,64 @@ def parse_docx_to_questions(
     media_dir: Optional[str] = None,
     media_url_prefix: str = '/media/question_images',
 ) -> Dict[str, Any]:
-    """Parse a .doc/.docx test file into structured questions.
-
-    Returns:
-      {
-        "title": str,
-        "questions": [
-           {
-             "number": int,
-             "question_text": str,
-             "image": str|None,
-             "options": [{"label":"A","text":"...","is_correct":bool}, ...],
-             "correct_answer": "A"|None,
-             "needs_review": bool,
-             "review_reasons": [str]
-           }, ...
-        ],
-        "warnings": [str]
-      }
-    """
+    """Parse a .doc/.docx test file into structured questions (no AI)."""
     warnings: List[str] = []
     name_lower = (filename or '').lower()
 
     tmp_src_dir = None
-    docx_path = None
     try:
         tmp_src_dir = tempfile.mkdtemp(prefix='wordsrc_')
         src_name = 'input.docx' if name_lower.endswith('.docx') else ('input.doc' if name_lower.endswith('.doc') else 'input.docx')
         src_path = os.path.join(tmp_src_dir, src_name)
         with open(src_path, 'wb') as f:
             f.write(file_bytes)
-
         docx_path, conv_tmp = convert_doc_to_docx(src_path)
-        try:
-            doc = Document(docx_path)
-        finally:
-            # cleanup conversion temp, but keep src tmp until end
-            if conv_tmp and os.path.isdir(conv_tmp):
-                # if docx_path is inside conv_tmp we already loaded it into memory? python-docx reads on open; safe to keep until after
-                pass
-        lines = _collect_lines(doc, media_dir, media_url_prefix)
-
-        # cleanup conv tmp after reading
-        # (safe because Document() read file)
-        # find conv tmp dir by checking parent
+        doc = Document(docx_path)
+        lines = _collect_rich_lines(doc, media_dir, media_url_prefix)
         if docx_path != src_path:
             conv_parent = os.path.dirname(docx_path)
             if conv_parent and os.path.basename(conv_parent).startswith('wordimport_'):
                 shutil.rmtree(conv_parent, ignore_errors=True)
     except Exception as e:
-        if tmp_src_dir and os.path.isdir(tmp_src_dir):
-            shutil.rmtree(tmp_src_dir, ignore_errors=True)
-        raise
+        raise ValueError(str(e) or 'Word faylni o`qib bo`lmadi.')
     finally:
         if tmp_src_dir and os.path.isdir(tmp_src_dir):
             shutil.rmtree(tmp_src_dir, ignore_errors=True)
 
-    # ---- build questions ----
+    # ---- pass 1: separate answer-key lines from body lines ----
+    key_map: Dict[int, str] = {}
+    body_lines: List[_RichLine] = []
+    for ln in lines:
+        t = ln.text.strip()
+        if not t:
+            continue
+        km = _ANSWER_KEY_LINE.match(t)
+        if km:
+            before = len(key_map)
+            _apply_answer_key(km.group(1), key_map)
+            # If the whole line is basically answer pairs, skip as body
+            rest = re.sub(r'\d{1,3}\s*[\.\-)\s]\s*\(?[' + _LETTER_CLASS + r']\)?', '', km.group(1))
+            if len(key_map) > before and len(rest.strip(' ,;|\t')) < 8:
+                continue
+        body_lines.append(ln)
+    # also detect trailing compact key like "1A 2C 3D 4B" or "1-A 2-C"
+    if not key_map:
+        for ln in body_lines[-8:]:
+            _apply_answer_key(ln.text, key_map)
+
+    # ---- pass 2: build questions ----
     questions: List[Dict[str, Any]] = []
     cur: Optional[Dict[str, Any]] = None
     cur_opt: Optional[Dict[str, Any]] = None
+    seen_numbers: List[int] = []
 
     def flush_option():
         nonlocal cur_opt
-        if cur and cur_opt is not None:
-            cur_opt['text'] = _norm_space(cur_opt['text'])
-            if cur_opt['text']:
-                cur['options'].append(cur_opt)
+        if cur is not None and cur_opt is not None:
+            txt = _clean_option_text(cur_opt['text'])
+            if txt:
+                cur['options'].append({'label': cur_opt['label'], 'text': txt,
+                                       'is_correct': bool(cur_opt['_em'])})
         cur_opt = None
 
     def flush_question():
@@ -365,208 +518,171 @@ def parse_docx_to_questions(
         if cur is None:
             return
         flush_option()
-        # finalize
-        qtext = _norm_space(cur.get('question_text', ''))
-        cur['question_text'] = qtext
-        # mark correct by bold ratio
-        for opt in cur['options']:
-            opt['is_correct'] = bool(opt.get('_bold', False))
-            opt.pop('_bold', None)
-            opt.pop('_bold_chars', None)
-            opt.pop('_total_chars', None)
-        # if none bold but exactly one option had whole-line bold marker
-        corrects = [o['label'] for o in cur['options'] if o.get('is_correct')]
-        cur['correct_answer'] = corrects[0] if len(corrects) == 1 else (corrects[0] if corrects else None)
-        # needs_review
-        reasons = []
-        if not qtext:
-            reasons.append('Savol matni topilmadi')
-        if len(cur['options']) < 2:
-            reasons.append('Variantlar 2 tadan kam')
-        if len(cur['options']) != 4:
-            # common case 4; flag if not 4 but still allow
-            if len(cur['options']) > 0:
-                reasons.append(f"Variantlar soni: {len(cur['options'])} (4 ta kutilgan)")
-        if len(corrects) == 0:
-            reasons.append("To'g'ri javob (bold) aniqlanmadi")
-        if len(corrects) > 1:
-            reasons.append(f"Bir nechta bold variant: {', '.join(corrects)}")
-        cur['needs_review'] = len(reasons) > 0
-        cur['review_reasons'] = reasons
-        # image: pick first
-        imgs = cur.get('_images') or []
+        cur['question_text'] = _norm_space(cur['question_text'])
+        imgs = cur.pop('_images', [])
         cur['image'] = imgs[0] if imgs else None
-        if len(imgs) > 1:
-            cur['extra_images'] = imgs[1:]
-        cur.pop('_images', None)
-        # keep only valid
-        if qtext or cur['options'] or cur['image']:
+        if cur['question_text'] or cur['options'] or cur['image']:
             questions.append(cur)
         cur = None
         cur_opt = None
 
-    def start_question(num: int, rest: str, line: _Line):
+    def start_question(num: int, rest: str, ln: _RichLine):
         nonlocal cur, cur_opt
         flush_question()
         cur = {
-            'number': num,
-            'question_text': rest.strip(),
-            'image': None,
-            'options': [],
-            'correct_answer': None,
-            'needs_review': False,
-            'review_reasons': [],
-            '_images': list(line.images),
+            'number': num, 'question_text': rest.strip(), 'image': None,
+            'options': [], 'correct_answer': None, '_images': list(ln.images),
+            '_order': len(questions),
         }
         cur_opt = None
-        # maybe options inline in rest
         if rest:
-            inline = _split_options_from_text(rest)
+            inline = _split_inline_options(rest)
             if inline:
-                # question text is before first option
-                first_start = inline[0][2]
-                cur['question_text'] = rest[:first_start].strip()
-                for (label, opt_text, _s, _e) in inline:
-                    # detect boldness by checking the option span in original full text
-                    # use line.full_text for ratio over the option span
-                    is_bold = _bold_ratio(opt_text, line.para) >= 0.6 if line.para is not None else False
-                    # also if whole para bold
-                    if not is_bold and line.para is not None:
-                        is_bold = _bold_ratio(label + ') ' + opt_text, line.para) >= 0.8
-                    cur['options'].append({'label': label, 'text': _norm_space(opt_text), 'is_correct': False, '_bold': is_bold})
+                cur['question_text'] = rest[:inline[0][2]].strip()
+                for (label, body, s, e) in inline:
+                    txt = _clean_option_text(body)
+                    if txt:
+                        cur['options'].append({'label': label, 'text': txt,
+                                               'is_correct': ln.emphasis(s, e)})
 
     def ensure_question():
         nonlocal cur
         if cur is None:
-            cur = {
-                'number': len(questions) + 1,
-                'question_text': '',
-                'image': None,
-                'options': [],
-                'correct_answer': None,
-                'needs_review': False,
-                'review_reasons': [],
-                '_images': [],
-            }
+            cur = {'number': 0, 'question_text': '', 'image': None,
+                   'options': [], 'correct_answer': None, '_images': [], '_order': len(questions)}
 
-    for line in lines:
-        # image-only line
-        if not line.text and line.images:
+    for ln in body_lines:
+        t = ln.text.strip()
+        if not t and ln.images:
             ensure_question()
-            cur['_images'].extend(line.images)
+            cur['_images'].extend(ln.images)
             continue
-        if not line.text:
-            continue
-
-        qmatch = _line_has_question(line)
-        if qmatch:
-            num, rest = qmatch
-            # but ignore if it looks like an option line like "1) foo" inside options? heuristic:
-            # if we already have a current question and it has no options yet and rest starts with option-like maybe not
-            start_question(num, rest, line)
+        if not t:
             continue
 
-        # option line?
-        optm = _line_option(line)
-        if optm and cur is not None:
-            flush_option()
-            label, opt_text = optm
-            # inline more options in same line
-            inline = _split_options_from_text(line.text)
-            if len(inline) >= 2:
-                # multiple options in one line
-                for (lab, otext, _s, _e) in inline:
-                    is_bold = _bold_ratio(otext, line.para) >= 0.6 if line.para is not None else (line.bold_ratio >= 0.6)
-                    cur['options'].append({'label': lab, 'text': _norm_space(otext), 'is_correct': False, '_bold': is_bold})
+        qm = _QUESTION_LINE.match(t)
+        if not qm and cur is None:
+            qm = _QUESTION_PAREN.match(t)
+        if qm and len(qm.group(1)) <= 3:
+            num = int(qm.group(1))
+            rest = (qm.group(2) or '').strip()
+            start_question(num, rest, ln)
+            seen_numbers.append(num)
+            continue
+
+        # numbered options 1) 2) 3) 4) inside a question
+        nm = _OPT_LINE_NUM.match(t)
+        if nm and cur is not None and 1 <= int(nm.group(1)) <= 8:
+            inline = _split_inline_options(t)
+            if inline and len(inline) >= 2:
+                flush_option()
+                for (label, body, s, e) in inline:
+                    txt = _clean_option_text(body)
+                    if txt:
+                        cur['options'].append({'label': label, 'text': txt, 'is_correct': ln.emphasis(s, e)})
                 cur_opt = None
             else:
-                is_bold = False
-                if line.para is not None:
-                    # check boldness of the option text span
-                    is_bold = _bold_ratio(opt_text, line.para) >= 0.6
-                    if not is_bold and line.bold_ratio >= 0.95:
-                        is_bold = True
-                else:
-                    is_bold = line.bold_ratio >= 0.6
-                cur_opt = {'label': label, 'text': opt_text, 'is_correct': False, '_bold': is_bold}
+                flush_option()
+                idx = int(nm.group(1))
+                label = chr(64 + idx)  # 1->A, 2->B...
+                body = nm.group(2) or ''
+                cur_opt = {'label': label, 'text': body, '_em': ln.emphasis(len(t) - len(body), len(t))}
             continue
 
-        # line contains inline options but didn't start with option marker (continuation + options)
-        if cur is not None:
-            inline = _split_options_from_text(line.text)
+        # letter option at line start
+        lm = _OPT_LINE_LETTER.match(t)
+        if lm and cur is not None:
+            label = _norm_label(lm.group(1))
+            inline = _split_inline_options(t)
             if len(inline) >= 2:
-                # treat as options line
                 flush_option()
-                for (lab, otext, _s, _e) in inline:
-                    is_bold = _bold_ratio(otext, line.para) >= 0.6 if line.para is not None else (line.bold_ratio >= 0.6)
-                    cur['options'].append({'label': lab, 'text': _norm_space(otext), 'is_correct': False, '_bold': is_bold})
+                for (lab, body, s, e) in inline:
+                    txt = _clean_option_text(body)
+                    if txt:
+                        cur['options'].append({'label': lab, 'text': txt, 'is_correct': ln.emphasis(s, e)})
+                cur_opt = None
+            else:
+                flush_option()
+                body = lm.group(2) or ''
+                cur_opt = {'label': label, 'text': body, '_em': ln.emphasis(len(t) - len(body), len(t))}
+            continue
+
+        # inline letter options not at line start
+        if cur is not None:
+            inline = _split_inline_options(t)
+            if len(inline) >= 2:
+                flush_option()
+                for (lab, body, s, e) in inline:
+                    txt = _clean_option_text(body)
+                    if txt:
+                        cur['options'].append({'label': lab, 'text': txt, 'is_correct': ln.emphasis(s, e)})
                 cur_opt = None
                 continue
 
-        # continuation: append to current option or question text
+        # continuation
         if cur is None:
-            # stray text before first question -> ignore but warn once
             continue
         if cur_opt is not None:
-            # continuation of option
-            cur_opt['text'] = (cur_opt['text'] + ' ' + line.text).strip()
-            # if this continuation is bold, keep bold flag
-            if line.para is not None and _bold_ratio(line.text, line.para) >= 0.6:
-                cur_opt['_bold'] = True
+            cur_opt['text'] = (cur_opt['text'] + ' ' + t).strip()
+            if ln.emphasis(0, len(t)):
+                cur_opt['_em'] = True
         elif len(cur['options']) == 0:
-            # continuation of question text
-            if cur['question_text']:
-                cur['question_text'] = cur['question_text'] + ' ' + line.text
-            else:
-                cur['question_text'] = line.text
-            if line.images:
-                cur['_images'].extend(line.images)
-        else:
-            # after options, maybe extra text - append to last option as continuation
-            if cur['options']:
-                cur['options'][-1]['text'] = (cur['options'][-1]['text'] + ' ' + line.text).strip()
+            cur['question_text'] = (cur['question_text'] + ' ' + t).strip() if cur['question_text'] else t
+            if ln.images:
+                cur['_images'].extend(ln.images)
+        elif cur['options']:
+            cur['options'][-1]['text'] = (cur['options'][-1]['text'] + ' ' + t).strip()
 
     flush_question()
 
-    # post-process: normalize labels, ensure is_correct boolean
+    # ---- pass 3: restore order for 2-column layouts & apply answer key ----
+    # If question numbers are sequential-ish and out of document order, sort by number.
+    numbered = [q for q in questions if q['number'] > 0]
+    if len(numbered) >= 2:
+        nums = [q['number'] for q in numbered]
+        monotonic = all(nums[i] < nums[i + 1] for i in range(len(nums) - 1))
+        if not monotonic and len(set(nums)) >= max(2, len(numbered) // 2):
+            # sort all: numbered by number, unnumbered keep relative position
+            questions.sort(key=lambda q: (q['number'] if q['number'] > 0 else 10 ** 6, q['_order']))
+
     cleaned = []
-    for q in questions:
-        opts = []
-        for o in q.get('options', []):
-            opts.append({
-                'label': o.get('label'),
-                'text': _norm_space(o.get('text', '')),
-                'is_correct': bool(o.get('is_correct')),
-            })
-        corrects = [o['label'] for o in opts if o['is_correct']]
-        reasons = list(q.get('review_reasons') or [])
-        # recompute reasons cleanly
+    for idx, q in enumerate(questions, start=1):
+        opts = q.get('options') or []
+        correct_labels = [o['label'] for o in opts if o.get('is_correct')]
+        # answer key overrides bold
+        qnum = q.get('number') or idx
+        if qnum in key_map:
+            key_label = key_map[qnum]
+            if any(o['label'] == key_label for o in opts):
+                for o in opts:
+                    o['is_correct'] = (o['label'] == key_label)
+                correct_labels = [key_label]
         reasons = []
-        if not q.get('question_text'):
+        qtext = q.get('question_text') or ''
+        if not qtext:
             reasons.append('Savol matni topilmadi')
         if len(opts) < 2:
             reasons.append('Variantlar 2 tadan kam')
-        if len(opts) not in (4, 5) and len(opts) > 0:
-            reasons.append(f"Variantlar soni: {len(opts)} (4 ta kutilgan)")
-        if len(corrects) == 0:
-            reasons.append("To'g'ri javob (bold) aniqlanmadi")
-        if len(corrects) > 1:
-            reasons.append(f"Bir nechta bold variant: {', '.join(corrects)}")
+        elif len(opts) not in (4, 5):
+            reasons.append(f'Variantlar soni: {len(opts)} (4 ta kutilgan)')
+        if len(correct_labels) == 0:
+            reasons.append("To'g'ri javob (bold/kalit) aniqlanmadi")
+        elif len(correct_labels) > 1:
+            reasons.append(f"Bir nechta belgilangan javob: {', '.join(correct_labels)}")
         cleaned.append({
-            'number': q.get('number'),
-            'question_text': q.get('question_text', ''),
+            'number': qnum,
+            'question_text': qtext,
             'image': q.get('image'),
             'image_url': q.get('image'),
             'image_path': q.get('image'),
-            'options': opts,
-            'correct_answer': corrects[0] if len(corrects) == 1 else (corrects[0] if corrects else None),
+            'options': [{'label': o['label'], 'text': o['text'], 'is_correct': bool(o.get('is_correct'))} for o in opts],
+            'correct_answer': correct_labels[0] if len(correct_labels) == 1 else (correct_labels[0] if correct_labels else None),
             'needs_review': len(reasons) > 0,
             'review_reasons': reasons,
         })
 
     if not cleaned:
         warnings.append('Savollar topilmadi. Hujjat formatini tekshiring (1. ... A) ... B) ...).')
-
     title = os.path.splitext(os.path.basename(filename or 'test'))[0][:200]
     return {'title': title, 'questions': cleaned, 'warnings': warnings}
 
