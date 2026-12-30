@@ -23,13 +23,13 @@ services:
         value: admin
       - key: ADMIN_PASSWORD
         sync: false
-databases:
-  - name: school-test-db
-    databaseName: school_test
-    user: school_test_user
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
       - key: SUPABASE_BUCKET
         value: rasmlar_uchun_test_platforma
+databases:
+  - name: school-test-db
+    databaseName: school_test
+    user: school_test_user
