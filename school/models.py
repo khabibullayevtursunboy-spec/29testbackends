@@ -21,7 +21,7 @@ class SchoolClass(models.Model):
 class Subject(models.Model):
     name=models.CharField(max_length=120,unique=True); description=models.TextField(blank=True); is_active=models.BooleanField(default=True)
 class Student(models.Model):
-    user=models.OneToOneField(User,null=True,on_delete=models.CASCADE); first_name=models.CharField(max_length=100); last_name=models.CharField(max_length=100); school_class=models.ForeignKey(SchoolClass,on_delete=models.PROTECT); student_code=models.CharField(max_length=20,unique=True)
+    user=models.OneToOneField(User,null=True,on_delete=models.CASCADE); first_name=models.CharField(max_length=100); last_name=models.CharField(max_length=100); school_class=models.ForeignKey(SchoolClass,on_delete=models.PROTECT); student_code=models.CharField(max_length=20,unique=True); login=models.CharField(max_length=60,unique=True,null=True,blank=True); password_hash=models.CharField(max_length=256,blank=True,default=''); backup_hash_1=models.CharField(max_length=256,blank=True,default=''); backup_hash_2=models.CharField(max_length=256,blank=True,default='')
 class Teacher(models.Model):
     user=models.OneToOneField(User,on_delete=models.CASCADE); first_name=models.CharField(max_length=100); last_name=models.CharField(max_length=100); subject_names=models.JSONField(default=list,blank=True); assigned_classes=models.JSONField(default=list,blank=True); bio=models.TextField(blank=True); phone=models.CharField(max_length=40,blank=True)
 class Test(models.Model):

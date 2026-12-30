@@ -16,6 +16,9 @@ urlpatterns = [
     path('auth/admin/login', views.admin_login),
     path('auth/teacher/login', views.teacher_login),
     path('auth/student/login', views.student_login),
+    path('auth/student/register', views.student_register),
+    path('auth/student/password-login', views.student_password_login),
+    path('student/change-password', views.student_change_password),
     path('auth/me', views.auth_me),
 
     path('student/tests', views.student_tests),

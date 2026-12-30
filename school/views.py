@@ -348,6 +348,132 @@ def student_login(r):
     return Response({'token': token_for(u), 'user': user_payload(u)})
 
 
+def _validate_password(p, label, min_len=8):
+    p = str(p or '')
+    if len(p) < min_len:
+        return f'{label} kamida {min_len} ta belgidan iborat bo`lishi kerak.'
+    if len(p) > 128:
+        return f'{label} juda uzun.'
+    return None
+
+
+def _unique_login(login: str):
+    login = str(login or '').strip().lower()
+    if not re.match(r'^[a-z0-9_.-]{3,40}$', login):
+        return 'Login faqat lotin harflari, raqam, _, . yoki - dan iborat, kamida 3 ta belgi bo`lishi kerak.'
+    if User.objects.filter(username__iexact='stu_' + login).exists() or Student.objects.filter(login__iexact=login).exists():
+        return 'Bu login band. Boshqa login tanlang.'
+    return None
+
+
+@api_view(['POST'])
+def student_register(r):
+    """Sign up with login + 1 main password + 2 backup passwords."""
+    if not _rate_limit(_client_key(r, 'student_register'), 20):
+        return err('Juda ko`p urinish. Keyinroq qayta urinib ko`ring.', 429)
+    fn = str(r.data.get('firstName', '')).strip()
+    ln = str(r.data.get('lastName', '')).strip()
+    login = str(r.data.get('login', '')).strip().lower()
+    pwd = str(r.data.get('password', ''))
+    bp1 = str(r.data.get('backup1', ''))
+    bp2 = str(r.data.get('backup2', ''))
+    if len(fn) < 2 or len(ln) < 2:
+        return err('Ism va familiyani kiriting.')
+    try:
+        cls = SchoolClass.objects.get(id=r.data.get('classId'), is_active=True)
+    except Exception:
+        return err('Sinf tanlanmadi yoki faol emas.')
+    bad = _unique_login(login)
+    if bad:
+        return err(bad)
+    for val, label, m in [(pwd, 'Asosiy parol', 8), (bp1, '1-zaxiraviy parol', 6), (bp2, '2-zaxiraviy parol', 6)]:
+        e = _validate_password(val, label, m)
+        if e:
+            return err(e)
+    if pwd == bp1 or pwd == bp2 or bp1 == bp2:
+        return err('Asosiy va zaxiraviy parollar bir-biridan farq qilishi kerak.')
+    code = 'STS-' + ''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(6))
+    with transaction.atomic():
+        u = User(username='stu_' + login, role='student', full_name=fn + ' ' + ln,
+                 password_hash=make_password(pwd))
+        u.save()
+        st = Student.objects.create(
+            user=u, first_name=fn, last_name=ln, school_class=cls, student_code=code,
+            login=login, password_hash=make_password(pwd),
+            backup_hash_1=make_password(bp1), backup_hash_2=make_password(bp2),
+        )
+    return Response({'token': token_for(u), 'user': user_payload(u), 'studentCode': code}, status=201)
+
+
+@api_view(['POST'])
+def student_password_login(r):
+    """Login with login + main or one of two backup passwords."""
+    if not _rate_limit(_client_key(r, 'student_pass_login') + ':' + str(r.data.get('login', ''))[:60], 15):
+        return err('Juda ko`p urinish. Keyinroq qayta urinib ko`ring.', 429)
+    login = str(r.data.get('login', '')).strip().lower()
+    pwd = str(r.data.get('password', ''))
+    st = Student.objects.select_related('user', 'school_class').filter(login__iexact=login).first()
+    if not st or not st.user or not st.user.is_active:
+        return err('Login yoki parol noto`g`ri.', 401)
+    used = None
+    if st.password_hash and check_password(pwd, st.password_hash):
+        used = 'main'
+    elif st.backup_hash_1 and check_password(pwd, st.backup_hash_1):
+        used = 'backup1'
+    elif st.backup_hash_2 and check_password(pwd, st.backup_hash_2):
+        used = 'backup2'
+    if not used:
+        return err('Login yoki parol noto`g`ri.', 401)
+    return Response({'token': token_for(st.user), 'user': user_payload(st.user), 'usedPassword': used})
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def student_change_password(r):
+    u = actor(r, 'student')
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    try:
+        st = Student.objects.get(user=u)
+    except Student.DoesNotExist:
+        return err('O`quvchi profili topilmadi.', 404)
+    cur = str(r.data.get('currentPassword', ''))
+    new_pwd = str(r.data.get('newPassword', ''))
+    bp1 = r.data.get('backup1')
+    bp2 = r.data.get('backup2')
+    ok = (
+        (st.password_hash and check_password(cur, st.password_hash))
+        or (st.backup_hash_1 and check_password(cur, st.backup_hash_1))
+        or (st.backup_hash_2 and check_password(cur, st.backup_hash_2))
+    )
+    if not ok:
+        return err('Joriy parol noto`g`ri.', 403)
+    e = _validate_password(new_pwd, 'Yangi asosiy parol', 8)
+    if e:
+        return err(e)
+    new_hashes = {'password_hash': make_password(new_pwd)}
+    if bp1 is not None and str(bp1) != '':
+        e = _validate_password(bp1, '1-zaxiraviy parol', 6)
+        if e:
+            return err(e)
+        new_hashes['backup_hash_1'] = make_password(str(bp1))
+    if bp2 is not None and str(bp2) != '':
+        e = _validate_password(bp2, '2-zaxiraviy parol', 6)
+        if e:
+            return err(e)
+        new_hashes['backup_hash_2'] = make_password(str(bp2))
+    final_p1 = new_hashes.get('backup_hash_1', st.backup_hash_1)
+    final_p2 = new_hashes.get('backup_hash_2', st.backup_hash_2)
+    if check_password(new_pwd, final_p1) or check_password(new_pwd, final_p2):
+        return err('Yangi asosiy parol zaxiraviy parollardan farq qilishi kerak.')
+    for k, v in new_hashes.items():
+        setattr(st, k, v)
+    st.save(update_fields=list(new_hashes.keys()))
+    u.password_hash = new_hashes['password_hash']
+    u.save(update_fields=['password_hash'])
+    return Response({'success': True, 'message': 'Parollar yangilandi.'})
+
+
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def auth_me(r):
