@@ -1720,6 +1720,229 @@ def teacher_profile(r):
     })
 
 
+# ---------------------------------------------------------------- ZEEMIKO social
+def _zee_user_info(u):
+    if not u:
+        return {'id': 0, 'name': 'Administrator', 'role': 'admin', 'className': ''}
+    role = u.role
+    class_name = ''
+    subject_names = []
+    try:
+        if role == 'student':
+            st = Student.objects.select_related('school_class').get(user=u)
+            class_name = st.school_class.name
+        elif role == 'teacher':
+            tc = Teacher.objects.get(user=u)
+            subject_names = tc.subject_names or []
+    except Exception:
+        pass
+    return {'id': u.id, 'name': u.full_name, 'role': role, 'className': class_name, 'subjectNames': subject_names}
+
+
+def _zee_post_json(p, uid=None):
+    return {
+        'id': p.id,
+        'body': p.body,
+        'image_url': p.image_url,
+        'created_at': p.created_at,
+        'author': _zee_user_info(p.author),
+        'likeCount': p.likes.count(),
+        'liked': bool(uid and p.likes.filter(user_id=uid).exists()),
+    }
+
+
+def _zee_conv_pair(u1, u2):
+    a, b = sorted([int(u1.id), int(u2.id)])
+    return a, b
+
+
+def _zee_conv_json(c, uid):
+    other_id = c.user_b_id if c.user_a_id == uid else c.user_a_id
+    other = User.objects.filter(id=other_id).first()
+    last = c.messages.order_by('-id').first()
+    unread = c.messages.filter(read_at__isnull=True).exclude(sender_id=uid).count()
+    return {
+        'id': c.id,
+        'other': _zee_user_info(other),
+        'lastMessage': last.text[:120] if last else '',
+        'lastAt': last.created_at if last else c.created_at,
+        'unread': unread,
+    }
+
+
+def _zee_msg_json(m):
+    return {'id': m.id, 'conversationId': m.conversation_id, 'senderId': m.sender_id,
+            'text': m.text, 'created_at': m.created_at, 'read_at': m.read_at}
+
+
+@api_view(['GET', 'POST'])
+@permission_classes([IsAuthenticated])
+def zee_posts(r):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    if r.method == 'GET':
+        qs = ZeePost.objects.select_related('author').prefetch_related('likes').order_by('-id')[:80]
+        return Response({'posts': [_zee_post_json(p, u.id) for p in qs]})
+    body = str(r.data.get('body') or '').strip()[:2000]
+    image_url = str(r.data.get('image_url') or '').strip()[:1000]
+    if not body and not image_url:
+        return err('Matn yoki rasm kiriting.')
+    if not _rate_limit(_client_key(r, 'zee_post'), 30):
+        return err('Juda ko`p post. Biroz kuting.', 429)
+    p = ZeePost.objects.create(author=u, body=body, image_url=image_url)
+    return Response({'post': _zee_post_json(p, u.id)}, status=201)
+
+
+@api_view(['POST', 'DELETE'])
+@permission_classes([IsAuthenticated])
+def zee_post_item(r, pk):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    try:
+        p = ZeePost.objects.get(id=pk)
+    except ZeePost.DoesNotExist:
+        return err('Post topilmadi.', 404)
+    if r.method == 'DELETE':
+        if p.author_id != u.id and u.role != 'admin':
+            return err('Ruxsat yo`q.', 403)
+        p.delete()
+        return Response({'deleted': True})
+    lk = ZeeLike.objects.filter(post=p, user=u).first()
+    if lk:
+        lk.delete()
+        liked = False
+    else:
+        ZeeLike.objects.create(post=p, user=u)
+        liked = True
+    return Response({'liked': liked, 'likeCount': p.likes.count()})
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def zee_upload_image(r):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    f = r.FILES.get('image') or r.FILES.get('file')
+    if not f:
+        return err('Rasm tanlanmagan.')
+    if f.size > 4 * 1024 * 1024:
+        return err('Rasm 4MB dan oshmasligi kerak.')
+    head = f.read(16)
+    f.seek(0)
+    if not (head.startswith((b'\x89PNG\r\n\x1a\n', b'\xff\xd8\xff', b'RIFF')) or (len(head) >= 6 and head[:6] in (b'GIF87a', b'GIF89a'))):
+        return err('Faqat PNG/JPEG/WEBP/GIF rasm.')
+    try:
+        from .supabase_storage import is_configured, upload_bytes
+        if not is_configured():
+            return err('Rasm storage sozlanmagan.', 503)
+    except Exception:
+        return err('Rasm storage sozlanmagan.', 503)
+    ext = '.png' if head.startswith(b'\x89PNG') else ('.jpg' if head.startswith(b'\xff\xd8') else ('.gif' if head[:6] in (b'GIF87a', b'GIF89a') else '.webp'))
+    path = f"zeemiko/posts/{secrets.token_hex(8)}{ext}"
+    url = upload_bytes(f.read(), path, content_type={'image/png': 'image/png', 'image/jpeg': 'image/jpeg', 'image/gif': 'image/gif', 'image/webp': 'image/webp'}[{'png': 'image/png', 'jpg': 'image/jpeg', 'gif': 'image/gif', 'webp': 'image/webp'}[ext.lstrip('.')]], upsert=True)
+    return Response({'image_url': url})
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def zee_people(r):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    q = str(r.query_params.get('q') or '').strip().lower()
+    users = User.objects.filter(is_active=True).exclude(id=u.id)
+    if u.role != 'admin':
+        users = users.filter(role__in=['student', 'teacher'])
+    if u.role == 'teacher':
+        users = users.filter(Q(role='student') | Q(role='teacher'))
+    if q:
+        users = users.filter(full_name__icontains=q)
+    users = users.order_by('role', 'full_name')[:100]
+    return Response({'people': [_zee_user_info(x) for x in users]})
+
+
+@api_view(['GET', 'POST'])
+@permission_classes([IsAuthenticated])
+def zee_conversations(r):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    if r.method == 'POST':
+        other_id = r.data.get('userId')
+        try:
+            other = User.objects.get(id=other_id, is_active=True)
+        except Exception:
+            return err('Foydalanuvchi topilmadi.', 404)
+        if other.id == u.id:
+            return err('O`zingiz bilan suhbat ochib bo`lmaydi.')
+        if other.role not in ('student', 'teacher') and u.role != 'admin':
+            return err('Bu foydalanuvchi bilan suhbat mumkin emas.', 403)
+        a, b = _zee_conv_pair(u, other)
+        c, _ = Conversation.objects.get_or_create(user_a_id=a, user_b_id=b)
+        return Response({'conversation': _zee_conv_json(c, u.id)}, status=201)
+    convs = Conversation.objects.filter(Q(user_a=u) | Q(user_b=u)).order_by('-id')[:60]
+    return Response({'conversations': [_zee_conv_json(c, u.id) for c in convs]})
+
+
+@api_view(['GET', 'POST'])
+@permission_classes([IsAuthenticated])
+def zee_messages(r, conv_id):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    try:
+        c = Conversation.objects.get(id=conv_id)
+    except Conversation.DoesNotExist:
+        return err('Suhbat topilmadi.', 404)
+    if u.id not in (c.user_a_id, c.user_b_id) and u.role != 'admin':
+        return err('Ruxsat yo`q.', 403)
+    if r.method == 'POST':
+        text = str(r.data.get('text') or '').strip()[:2000]
+        if not text:
+            return err('Xabar bo`sh.')
+        if not _rate_limit(_client_key(r, 'zee_msg'), 60):
+            return err('Juda ko`p xabar. Biroz kuting.', 429)
+        m = ZeeMessage.objects.create(conversation=c, sender=u, text=text)
+        return Response({'message': _zee_msg_json(m)}, status=201)
+    after = r.query_params.get('after')
+    qs = c.messages.order_by('id')
+    if after and str(after).isdigit():
+        qs = qs.filter(id__gt=int(after))
+    msgs = list(qs[:200])
+    # mark other's messages as read
+    c.messages.filter(read_at__isnull=True).exclude(sender=u).update(read_at=timezone.now())
+    return Response({'messages': [_zee_msg_json(m) for m in msgs]})
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def zee_unread(r):
+    u = current_user(r)
+    if not u:
+        return err('Ruxsat yo`q.', 403)
+    convs = Conversation.objects.filter(Q(user_a=u) | Q(user_b=u))
+    ids = list(convs.values_list('id', flat=True))
+    count = ZeeMessage.objects.filter(conversation_id__in=ids, read_at__isnull=True).exclude(sender=u).count()
+    return Response({'unread': count})
+
+
+@api_view(['DELETE'])
+@permission_classes([IsAuthenticated])
+def zee_admin_delete(r, kind, pk):
+    if r.user is None or current_user(r).role != 'admin':
+        return err('Ruxsat yo`q.', 403)
+    if kind == 'post':
+        ZeePost.objects.filter(id=pk).delete()
+    elif kind == 'message':
+        ZeeMessage.objects.filter(id=pk).delete()
+    else:
+        return err('Noto`g`ri tur.', 400)
+    return Response({'deleted': True})
+
+
 # ---------------------------------------------------------------- public posts (Khabibullayev posts)
 POST_EMOJIS = ['like', 'love', 'fire', 'clap', 'wow']
 POST_KINDS = ['text', 'image', 'video', 'file']

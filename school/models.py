@@ -66,3 +66,34 @@ class PostReaction(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     class Meta:
         unique_together = [('post', 'visitor_id', 'emoji')]
+
+
+class ZeePost(models.Model):
+    author = models.ForeignKey(User, null=True, on_delete=models.SET_NULL)
+    body = models.TextField(blank=True)
+    image_url = models.TextField(blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class ZeeLike(models.Model):
+    post = models.ForeignKey(ZeePost, on_delete=models.CASCADE, related_name='likes')
+    user = models.ForeignKey(User, on_delete=models.CASCADE)
+    created_at = models.DateTimeField(auto_now_add=True)
+    class Meta:
+        unique_together = [('post', 'user')]
+
+
+class Conversation(models.Model):
+    user_a = models.ForeignKey(User, on_delete=models.CASCADE, related_name='conv_a')
+    user_b = models.ForeignKey(User, on_delete=models.CASCADE, related_name='conv_b')
+    created_at = models.DateTimeField(auto_now_add=True)
+    class Meta:
+        unique_together = [('user_a', 'user_b')]
+
+
+class ZeeMessage(models.Model):
+    conversation = models.ForeignKey(Conversation, on_delete=models.CASCADE, related_name='messages')
+    sender = models.ForeignKey(User, on_delete=models.CASCADE)
+    text = models.TextField()
+    read_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)

@@ -5,6 +5,15 @@ from . import views
 urlpatterns = [
     path('health/', views.health),
     path('public/bootstrap', views.public_bootstrap),
+
+    path('zee/posts', views.zee_posts),
+    path('zee/posts/<int:pk>', views.zee_post_item),
+    path('zee/upload-image', views.zee_upload_image),
+    path('zee/people', views.zee_people),
+    path('zee/conversations', views.zee_conversations),
+    path('zee/conversations/<int:conv_id>/messages', views.zee_messages),
+    path('zee/unread', views.zee_unread),
+    path('zee/admin/<str:kind>/<int:pk>', views.zee_admin_delete),
     path('public/posts', views.public_posts),
     path('public/posts/<int:pk>/react', views.public_post_react),
     path('admin/posts', views.admin_posts),
