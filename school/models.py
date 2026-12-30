@@ -44,3 +44,25 @@ class Violation(models.Model):
     attempt=models.ForeignKey(Attempt,on_delete=models.CASCADE); test=models.ForeignKey(Test,on_delete=models.CASCADE); student=models.ForeignKey(Student,on_delete=models.CASCADE); teacher=models.ForeignKey(Teacher,on_delete=models.CASCADE); event_type=models.CharField(max_length=30); details=models.TextField(blank=True); occurred_at=models.DateTimeField(auto_now_add=True); reviewed_by_teacher=models.BooleanField(default=False)
 class Setting(models.Model): key=models.CharField(max_length=100,unique=True); value=models.TextField()
 class Activity(models.Model): actor_role=models.CharField(max_length=20); actor_name=models.CharField(max_length=200); action=models.CharField(max_length=250); target_type=models.CharField(max_length=60,blank=True); target_id=models.CharField(max_length=60,blank=True); details=models.TextField(blank=True); created_at=models.DateTimeField(auto_now_add=True)
+
+class Post(models.Model):
+    KIND = [('text', 'text'), ('image', 'image'), ('video', 'video'), ('file', 'file')]
+    author = models.ForeignKey(User, null=True, on_delete=models.SET_NULL)
+    title = models.CharField(max_length=200, blank=True)
+    body = models.TextField(blank=True)
+    kind = models.CharField(max_length=10, choices=KIND, default='text')
+    media_url = models.TextField(blank=True, default='')
+    media_name = models.CharField(max_length=255, blank=True, default='')
+    pinned = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class PostReaction(models.Model):
+    EMOJI = [('like', 'like'), ('love', 'love'), ('fire', 'fire'), ('clap', 'clap'), ('wow', 'wow')]
+    post = models.ForeignKey(Post, on_delete=models.CASCADE, related_name='reactions')
+    emoji = models.CharField(max_length=10, choices=EMOJI, default='like')
+    visitor_id = models.CharField(max_length=80)
+    created_at = models.DateTimeField(auto_now_add=True)
+    class Meta:
+        unique_together = [('post', 'visitor_id', 'emoji')]

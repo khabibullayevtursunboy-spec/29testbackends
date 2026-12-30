@@ -1594,6 +1594,152 @@ def teacher_profile(r):
     })
 
 
+# ---------------------------------------------------------------- public posts (Khabibullayev posts)
+POST_EMOJIS = ['like', 'love', 'fire', 'clap', 'wow']
+POST_KINDS = ['text', 'image', 'video', 'file']
+POST_MEDIA_MAX = 40 * 1024 * 1024  # 40MB for video/file, images separately compressed by client
+
+
+def _post_json(p, visitor_id=None):
+    counts = {}
+    for row in p.reactions.values('emoji').annotate(c=Count('id')):
+        counts[row['emoji']] = row['c']
+    mine = []
+    if visitor_id:
+        mine = list(p.reactions.filter(visitor_id=visitor_id).values_list('emoji', flat=True))
+    return {
+        'id': p.id,
+        'title': p.title,
+        'body': p.body,
+        'kind': p.kind,
+        'media_url': p.media_url,
+        'media_name': p.media_name,
+        'pinned': p.pinned,
+        'authorName': p.author.full_name if p.author else 'Administrator',
+        'created_at': p.created_at,
+        'updated_at': p.updated_at,
+        'reactions': counts,
+        'myReactions': mine,
+        'totalReactions': sum(counts.values()),
+    }
+
+
+@api_view(['GET'])
+def public_posts(r):
+    visitor = str(r.query_params.get('visitorId') or r.META.get('HTTP_X_VISITOR_ID') or '')[:80]
+    qs = Post.objects.select_related('author').order_by('-pinned', '-created_at')[:100]
+    return Response({'posts': [_post_json(p, visitor) for p in qs]})
+
+
+@api_view(['POST'])
+def public_post_react(r, pk):
+    visitor = str(r.data.get('visitorId') or r.META.get('HTTP_X_VISITOR_ID') or '').strip()[:80]
+    emoji = str(r.data.get('emoji') or 'like').strip()
+    if not visitor:
+        return err('Visitor ID kerak.', 400)
+    if emoji not in POST_EMOJIS:
+        return err('Noto`g`ri reaksiya.', 400)
+    try:
+        post = Post.objects.get(id=pk)
+    except Post.DoesNotExist:
+        return err('Post topilmadi.', 404)
+    existing = PostReaction.objects.filter(post=post, visitor_id=visitor, emoji=emoji).first()
+    if existing:
+        existing.delete()
+        active = False
+    else:
+        PostReaction.objects.create(post=post, visitor_id=visitor, emoji=emoji)
+        active = True
+    return Response(_post_json(post, visitor) | {'active': active})
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def admin_post_media(r):
+    if not admin_guard(r):
+        return err('Ruxsat yo`q.', 403)
+    f = r.FILES.get('file')
+    if not f:
+        return err('Fayl tanlanmagan.')
+    if f.size > POST_MEDIA_MAX:
+        return err('Fayl hajmi 40 MB dan oshmasligi kerak.')
+    kind = str(r.data.get('kind') or 'file')
+    if kind not in POST_KINDS:
+        kind = 'file'
+    try:
+        from .supabase_storage import is_configured, upload_bytes
+        if not is_configured():
+            return err('Media storage sozlanmagan.', 503)
+    except Exception:
+        return err('Media storage sozlanmagan.', 503)
+    import mimetypes as _mt
+    raw = f.read()
+    ct = getattr(f, 'content_type', None) or _mt.guess_type(f.name or '')[0] or 'application/octet-stream'
+    ext = os.path.splitext(f.name or '')[1].lower() or (_mt.guess_extension(ct) or '.bin')
+    # safe ext
+    if not re.match(r'^\.[a-z0-9]{1,8}$', ext):
+        ext = '.bin'
+    path = f"posts/{secrets.token_hex(8)}{ext}"
+    url = upload_bytes(raw, path, content_type=ct, upsert=True)
+    return Response({'url': url, 'name': (f.name or 'file')[:255], 'content_type': ct})
+
+
+@api_view(['GET', 'POST'])
+@permission_classes([IsAuthenticated])
+def admin_posts(r):
+    if not admin_guard(r):
+        return err('Ruxsat yo`q.', 403)
+    if r.method == 'GET':
+        qs = Post.objects.select_related('author').order_by('-pinned', '-created_at')[:100]
+        return Response({'posts': [_post_json(p) for p in qs]})
+    d = r.data
+    title = str(d.get('title') or '').strip()[:200]
+    body = str(d.get('body') or '').strip()[:5000]
+    kind = str(d.get('kind') or 'text')
+    media_url = str(d.get('media_url') or '').strip()
+    media_name = str(d.get('media_name') or '').strip()[:255]
+    pinned = bool(d.get('pinned'))
+    if kind not in POST_KINDS:
+        return err('Post turi noto`g`ri.')
+    if not title and not body and not media_url:
+        return err('Post matni, sarlavhasi yoki fayli bo`lishi kerak.')
+    if kind in ('image', 'video', 'file') and not media_url:
+        return err('Media fayl yuklanmagan.')
+    u = current_user(r)
+    p = Post.objects.create(author=u, title=title, body=body, kind=kind,
+                            media_url=media_url, media_name=media_name, pinned=pinned)
+    return Response({'post': _post_json(p)}, status=201)
+
+
+@api_view(['PUT', 'PATCH', 'DELETE'])
+@permission_classes([IsAuthenticated])
+def admin_post_item(r, pk):
+    if not admin_guard(r):
+        return err('Ruxsat yo`q.', 403)
+    try:
+        p = Post.objects.get(id=pk)
+    except Post.DoesNotExist:
+        return err('Post topilmadi.', 404)
+    if r.method == 'DELETE':
+        p.delete()
+        return Response({'deleted': True})
+    d = r.data
+    if 'title' in d:
+        p.title = str(d.get('title') or '').strip()[:200]
+    if 'body' in d:
+        p.body = str(d.get('body') or '').strip()[:5000]
+    if 'pinned' in d:
+        p.pinned = bool(d.get('pinned'))
+    if 'media_url' in d:
+        p.media_url = str(d.get('media_url') or '').strip()
+    if 'media_name' in d:
+        p.media_name = str(d.get('media_name') or '').strip()[:255]
+    if 'kind' in d and d.get('kind') in POST_KINDS:
+        p.kind = d.get('kind')
+    p.save()
+    return Response({'post': _post_json(p)})
+
+
 # ---------------------------------------------------------------- admin
 def admin_guard(r):
     return actor(r, 'admin')

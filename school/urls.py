@@ -5,6 +5,11 @@ from . import views
 urlpatterns = [
     path('health/', views.health),
     path('public/bootstrap', views.public_bootstrap),
+    path('public/posts', views.public_posts),
+    path('public/posts/<int:pk>/react', views.public_post_react),
+    path('admin/posts', views.admin_posts),
+    path('admin/posts/<int:pk>', views.admin_post_item),
+    path('admin/posts/media', views.admin_post_media),
 
     path('auth/admin/status', views.admin_status),
     path('auth/admin/claim', views.admin_claim),
