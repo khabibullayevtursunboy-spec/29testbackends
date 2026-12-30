@@ -1,5 +1,13 @@
-from django.db import migrations, models
+from django.db import migrations, models, connection
 import django.db.models.deletion
+
+
+def _drop_orphan_tables(apps, schema_editor):
+    # If a previous concurrent/partial migrate already created these tables
+    # without recording the migration, remove empty leftovers so CreateModel succeeds.
+    with connection.cursor() as cursor:
+        for tbl in ('school_zeemessage', 'school_conversation', 'school_zeelike', 'school_zeepost'):
+            cursor.execute('DROP TABLE IF EXISTS "%s" CASCADE' % tbl)
 
 
 class Migration(migrations.Migration):
@@ -9,6 +17,7 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RunPython(_drop_orphan_tables, migrations.RunPython.noop),
         migrations.CreateModel(
             name='ZeePost',
             fields=[
