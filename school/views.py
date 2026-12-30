@@ -55,7 +55,7 @@ def err(msg, code=400):
 def user_payload(u):
     if u.role == 'student':
         s = Student.objects.select_related('school_class').get(user=u)
-        return {'role': 'student', 'studentId': s.id, 'firstName': s.first_name, 'lastName': s.last_name,
+        return {'role': 'student', 'userId': u.id, 'studentId': s.id, 'firstName': s.first_name, 'lastName': s.last_name,
                 'fullName': u.full_name, 'classId': s.school_class_id, 'className': s.school_class.name,
                 'studentCode': s.student_code}
     if u.role == 'teacher':
