@@ -338,6 +338,8 @@ def student_login(r):
         st = Student.objects.filter(first_name__iexact=fn, last_name__iexact=ln, school_class=cls).first()
     if st and code and st.student_code.upper() != code:
         return err('Individual o??~quvchi kodingizni kiriting.', 403)
+    if st and st.user and not st.user.is_active:
+        return err('Hisobingiz bloklangan. Administrator yoki o`qituvchiga murojaat qiling.', 403)
     if not st:
         code = code or 'STS-' + ''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(6))
         u = User(username='student_' + secrets.token_hex(6), role='student', full_name=fn + ' ' + ln,
@@ -1720,6 +1722,80 @@ def teacher_profile(r):
     })
 
 
+# ---------------------------------------------------------------- teacher profile management
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def teacher_people(r):
+    """Teacher sees students (own classes) and other teachers with block status."""
+    u, t = teacher_required(r)
+    if not u or not t:
+        return err('Ruxsat yo`q.', 403)
+    assigned = set(t.assigned_classes or [])
+    students = Student.objects.select_related('user', 'school_class').all()
+    if assigned:
+        students = students.filter(school_class__name__in=assigned)
+    teachers = Teacher.objects.select_related('user').exclude(user=u)
+    return Response({
+        'students': [{
+            'id': s.id, 'userId': s.user_id, 'first_name': s.first_name, 'last_name': s.last_name,
+            'student_code': s.student_code, 'login': s.login, 'class_id': s.school_class_id,
+            'class_name': s.school_class.name, 'is_active': bool(s.user and s.user.is_active),
+        } for s in students.order_by('school_class__name', 'first_name')[:200]],
+        'teachers': [{
+            'id': tc.id, 'userId': tc.user_id, 'fullName': tc.first_name + ' ' + tc.last_name,
+            'username': tc.user.username, 'subjectNames': tc.subject_names,
+            'assignedClasses': tc.assigned_classes,
+            'is_active': bool(tc.user.is_active), 'is_approved': bool(tc.user.is_approved),
+        } for tc in teachers.order_by('first_name')[:100]],
+    })
+
+
+@api_view(['PUT', 'DELETE'])
+@permission_classes([IsAuthenticated])
+def teacher_manage_person(r, kind, pk):
+    """Teacher can block/unblock or delete a student (own class) or another teacher."""
+    u, t = teacher_required(r)
+    if not u or not t:
+        return err('Ruxsat yo`q.', 403)
+    if kind == 'student':
+        obj = Student.objects.select_related('user', 'school_class').filter(id=pk).first()
+        if not obj:
+            return err('O`quvchi topilmadi.', 404)
+        assigned = set(t.assigned_classes or [])
+        if assigned and obj.school_class.name not in assigned:
+            return err('Bu o`quvchi sizga biriktirilmagan.', 403)
+        target_user = obj.user
+    elif kind == 'teacher':
+        obj = Teacher.objects.select_related('user').filter(id=pk).first()
+        if not obj:
+            return err('O`qituvchi topilmadi.', 404)
+        target_user = obj.user
+    else:
+        return err('Noto`g`ri tur.', 400)
+
+    if r.method == 'DELETE':
+        uid = target_user.id if target_user else None
+        obj.delete()
+        if uid:
+            User.objects.filter(id=uid).delete()
+        return Response({'deleted': True})
+
+    d = r.data
+    if 'isActive' in d:
+        val = d.get('isActive')
+        active = val.strip().lower() in ('1', 'true', 'yes') if isinstance(val, str) else bool(val)
+        if target_user:
+            target_user.is_active = active
+            target_user.save(update_fields=['is_active'])
+    if kind == 'teacher' and 'isApproved' in d:
+        val = d.get('isApproved')
+        approved = val.strip().lower() in ('1', 'true', 'yes') if isinstance(val, str) else bool(val)
+        if target_user:
+            target_user.is_approved = approved
+            target_user.save(update_fields=['is_approved'])
+    return Response({'saved': True, 'is_active': bool(target_user and target_user.is_active)})
+
+
 # ---------------------------------------------------------------- Essay exchange
 def _essay_json(e, uid=None):
     return {
@@ -2519,9 +2595,11 @@ def admin_teacher_item(r, pk):
         u.username = username
         u.full_name = f'{first_name} {last_name}'.strip()
         if 'isActive' in d:
-            u.is_active = bool(d.get('isActive'))
+            val = d.get('isActive')
+            u.is_active = val.strip().lower() in ('1', 'true', 'yes') if isinstance(val, str) else bool(val)
         if 'isApproved' in d:
-            u.is_approved = bool(d.get('isApproved'))
+            val = d.get('isApproved')
+            u.is_approved = val.strip().lower() in ('1', 'true', 'yes') if isinstance(val, str) else bool(val)
         if new_password:
             u.password_hash = make_password(new_password)
 
@@ -2631,9 +2709,11 @@ def admin_students(r):
     if not admin_guard(r):
         return err('Ruxsat yo‘q.', 403)
     return Response({'students': [{
-        'id': s.id, 'first_name': s.first_name, 'last_name': s.last_name, 'student_code': s.student_code,
-        'class_id': s.school_class_id, 'class_name': s.school_class.name}
-        for s in Student.objects.select_related('school_class')]})
+        'id': s.id, 'userId': s.user_id, 'first_name': s.first_name, 'last_name': s.last_name,
+        'student_code': s.student_code, 'login': s.login,
+        'class_id': s.school_class_id, 'class_name': s.school_class.name,
+        'is_active': bool(s.user and s.user.is_active)}
+        for s in Student.objects.select_related('school_class', 'user')]})
 
 
 @api_view(['PUT', 'DELETE'])
@@ -2646,12 +2726,23 @@ def admin_student_item(r, pk):
     except Exception:
         return err('O‘quvchi topilmadi.', 404)
     if r.method == 'DELETE':
-        s.user.delete()
+        uid = s.user_id
+        s.delete()
+        if uid:
+            User.objects.filter(id=uid).delete()
         return Response({'deleted': True})
-    s.first_name = r.data.get('firstName', s.first_name)
-    s.last_name = r.data.get('lastName', s.last_name)
+    d = r.data
+    if 'isActive' in d:
+        active = d.get('isActive')
+        if isinstance(active, str):
+            active = active.strip().lower() in ('1', 'true', 'yes')
+        if s.user:
+            s.user.is_active = bool(active)
+            s.user.save(update_fields=['is_active'])
+    s.first_name = str(d.get('firstName', s.first_name)).strip() or s.first_name
+    s.last_name = str(d.get('lastName', s.last_name)).strip() or s.last_name
     s.save()
-    return Response({'saved': True})
+    return Response({'saved': True, 'is_active': bool(s.user and s.user.is_active)})
 
 
 @api_view(['PATCH', 'DELETE'])
