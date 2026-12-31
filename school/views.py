@@ -491,8 +491,8 @@ def student_tests(r):
     if not u:
         return err('Faqat o‘quvchi uchun.', 403)
     st = Student.objects.get(user=u)
-    ts = Test.objects.filter(school_class=st.school_class, status__in=['active', 'scheduled']).select_related(
-        'subject', 'teacher')
+    ts = Test.objects.filter(Q(school_class=st.school_class) | Q(for_all_classes=True), status__in=['active', 'scheduled']).select_related(
+        'subject', 'teacher').distinct()
     return Response({'tests': [test_card(t, st) for t in ts if t.questions.exists()]})
 
 
@@ -508,7 +508,7 @@ def start_test(r, test_id):
         return err('O`quvchi profili topilmadi.', 403)
     with transaction.atomic():
         try:
-            t = Test.objects.select_related('teacher', 'subject').select_for_update().get(id=test_id, school_class=st.school_class)
+            t = Test.objects.select_related('teacher', 'subject').select_for_update().filter(Q(school_class=st.school_class) | Q(for_all_classes=True)).get(id=test_id)
         except Exception:
             return err('Ushbu sinf uchun test topilmadi.', 404)
         if (t.status not in ['active', 'scheduled'] or (t.starts_at and t.starts_at > timezone.now())
@@ -648,7 +648,9 @@ def test_json(t):
     return {'id': t.id, 'teacher_id': t.teacher_id, 'subject_id': t.subject_id, 'class_id': t.school_class_id,
             'title': t.title, 'description': t.description, 'duration_minutes': t.duration_minutes,
             'max_attempts': t.max_attempts, 'starts_at': t.starts_at, 'ends_at': t.ends_at,
-            'status': t.status, 'subject_name': t.subject.name, 'class_name': t.school_class.name,
+            'status': t.status, 'subject_name': t.subject.name,
+            'class_name': (t.school_class.name if t.school_class else 'Barcha sinflar'),
+            'for_all_classes': bool(getattr(t, 'for_all_classes', False)),
             'teacher_name': t.teacher.first_name + ' ' + t.teacher.last_name,
             'question_count': t.questions.count(),
             'submission_count': TestResult.objects.filter(test=t).count(), 'created_at': t.created_at}
@@ -723,9 +725,16 @@ def save_test(r, pk=None):
     d = r.data
     try:
         subj = Subject.objects.get(id=d.get('subjectId'))
-        cls = SchoolClass.objects.get(id=d.get('classId'))
     except Exception:
-        return err('Fan yoki sinf topilmadi.')
+        return err('Fan topilmadi.')
+    raw_cls = d.get('classId')
+    for_all = bool(d.get('forAllClasses')) or str(raw_cls).strip().lower() in ('all', '0', 'none', '')
+    cls = None
+    if not for_all:
+        try:
+            cls = SchoolClass.objects.get(id=raw_cls)
+        except Exception:
+            return err('Sinf topilmadi.')
     questions = d.get('questions', [])
     if not str(d.get('title', '')).strip() or not questions:
         return err('Test nomi va kamida bitta savol majburiy.')
@@ -743,6 +752,7 @@ def save_test(r, pk=None):
         # On PUT, keep existing status/dates when keys are omitted
         x.subject = subj
         x.school_class = cls
+        x.for_all_classes = for_all
         x.title = str(d['title'])[:200]
         x.description = str(d.get('description', ''))[:1000]
         x.duration_minutes = max(1, min(300, int(d.get('durationMinutes') or 30)))
@@ -1252,7 +1262,7 @@ def teacher_stats(r):
             'id': x.id,
             'title': x.title,
             'subject_name': x.subject.name,
-            'class_name': x.school_class.name,
+            'class_name': (x.school_class.name if x.school_class else 'Barcha sinflar'),
             'submissions': rs.count(),
             'avg_percentage': round(agg['a'] or 0, 1),
             'min_percentage': agg['mn'],
